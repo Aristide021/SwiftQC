@@ -7,7 +7,6 @@
 //
 import XCTest
 @testable import SwiftQC
-import Gen
 
 // MARK: - Mock Reporter for Testing (Use the version from your "least errors" paste)
 class SpyReporter: Reporter, @unchecked Sendable {

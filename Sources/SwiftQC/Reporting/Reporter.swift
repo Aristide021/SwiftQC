@@ -126,7 +126,9 @@ public struct XCTestReporter: Reporter {
         #if canImport(XCTest)
         XCTFail(message, file: file, line: line)
         #else
-        fatalError(message)
+        // On platforms without XCTest (Linux CLI, Windows), print and let the
+        // TestResult return value communicate the failure to the caller.
+        print("❌ \(message)")
         #endif
     }
 }

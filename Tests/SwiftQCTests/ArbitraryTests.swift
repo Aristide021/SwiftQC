@@ -7,7 +7,6 @@
 //
 import XCTest
 @testable import SwiftQC
-import Gen
 import Foundation // For Decimal, UUID
 #if canImport(CoreGraphics)
 import CoreGraphics // For CGFloat

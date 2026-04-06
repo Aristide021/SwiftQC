@@ -6,10 +6,9 @@
 //  Copyright (c) 2025 Sheldon Aristide. All rights reserved.
 //
 
-import Gen
 
 /// A property test: a generator plus an async-throwing assertion.
-public struct Property<Value> {
+public struct Property<Value: Sendable> {
   public let gen: Gen<Value>
   public let test: (Value) async throws -> Void
 

@@ -7,7 +7,6 @@
 //
 import XCTest
 @testable import SwiftQC
-import Gen
 
 final class GeneratorsTests: XCTestCase {
 

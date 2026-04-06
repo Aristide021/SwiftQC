@@ -7,7 +7,6 @@
 //
 import XCTest
 @testable import SwiftQC // Use @testable to access internal types if needed
-import Gen             // <--- IMPORT Gen HERE
 
 // A helper struct for testing enum shrinking
 internal struct NoShrink<T>: Shrinker {

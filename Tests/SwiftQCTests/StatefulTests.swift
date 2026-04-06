@@ -7,7 +7,6 @@
 //
 import XCTest
 @testable import SwiftQC // Use @testable to access internal types like stateful runner
-import Gen             // For Gen if needed by models
 
 // MARK: - Example StateModel: Counter (Copied and adapted from our discussion)
 
