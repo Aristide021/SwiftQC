@@ -37,6 +37,34 @@ public enum Shrinkers {
   /// Shrinks a `Float` towards zero and other simple values.
   public static var float: FloatShrinker { FloatShrinker() }
 
+  #if arch(arm64)
+  /// Shrinks a `Float16` towards zero and other simple values.
+  public static var float16: Float16Shrinker { Float16Shrinker() }
+  #endif
+
+  // MARK: - SIMD Shrinker Factories
+
+  /// Creates a shrinker for `SIMD2<Scalar>` that independently shrinks each lane.
+  public static func simd2<Scalar: SIMDScalar>(
+    _ laneShrinker: any Shrinker<Scalar>
+  ) -> SIMDShrinker<SIMD2<Scalar>> {
+    SIMDShrinker(laneShrinker)
+  }
+
+  /// Creates a shrinker for `SIMD3<Scalar>` that independently shrinks each lane.
+  public static func simd3<Scalar: SIMDScalar>(
+    _ laneShrinker: any Shrinker<Scalar>
+  ) -> SIMDShrinker<SIMD3<Scalar>> {
+    SIMDShrinker(laneShrinker)
+  }
+
+  /// Creates a shrinker for `SIMD4<Scalar>` that independently shrinks each lane.
+  public static func simd4<Scalar: SIMDScalar>(
+    _ laneShrinker: any Shrinker<Scalar>
+  ) -> SIMDShrinker<SIMD4<Scalar>> {
+    SIMDShrinker(laneShrinker)
+  }
+
   // MARK: - Fixed-Width Integer Shrinker Accessors
   // These refer to the structs defined in FixedWidthInteger+Arbitrary.swift
   public static var int8: Int8Shrinker { Int8Shrinker() }
@@ -88,7 +116,6 @@ public enum Shrinkers {
   }
   
   /// Creates a shrinker by combining multiple shrinkers.
-  @available(macOS 13.0, iOS 16.0, tvOS 16.0, watchOS 9.0, *)
   public static func combine<T>(
     _ shrinkers: [any Shrinker<T>]
   ) -> CombinedShrinker<T> {
@@ -277,7 +304,6 @@ public struct NoShrinkShrinker<T>: Shrinker {
 }
 
 /// A shrinker that combines multiple shrinkers.
-@available(macOS 13.0, iOS 16.0, tvOS 16.0, watchOS 9.0, *)
 public struct CombinedShrinker<T>: Shrinker {
     public typealias Value = T
     
