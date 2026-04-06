@@ -6,7 +6,6 @@
 //  Copyright (c) 2025 Sheldon Aristide. All rights reserved.
 //
 
-import Gen
 
 fileprivate struct ContiguousArrayShrinker<ElementConformant: Arbitrary>: Shrinker 
     where ElementConformant.Value: Hashable {

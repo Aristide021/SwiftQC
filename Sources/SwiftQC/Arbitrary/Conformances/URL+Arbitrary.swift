@@ -6,7 +6,6 @@
 //  Copyright (c) 2025 Sheldon Aristide. All rights reserved.
 //
 
-import Gen
 import Foundation
 
 public struct URLShrinker: Shrinker { // ... (Keep your existing URLShrinker logic) ...

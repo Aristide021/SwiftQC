@@ -5,7 +5,6 @@
 //  Created by Sheldon Aristide on 5/12/25.
 //  Copyright (c) 2025 Sheldon Aristide. All rights reserved.
 //
-import Gen // Assuming this is PointFree's Gen
 
 /// A helper shrinker for arrays that wraps an `any Shrinker` for its elements.
 fileprivate struct ArrayElementShrinker<ElementValue>: Shrinker {

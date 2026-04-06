@@ -5,7 +5,6 @@
 //  Created by Sheldon Aristide on 5/12/25.
 //  Copyright (c) 2025 Sheldon Aristide. All rights reserved.
 //
-import Gen
 
 public struct UnicodeScalarShrinker: Shrinker {
     public typealias Value = Unicode.Scalar

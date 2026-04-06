@@ -5,7 +5,6 @@
 //  Created by Sheldon Aristide on 5/12/25.
 //  Copyright (c) 2025 Sheldon Aristide. All rights reserved.
 //
-import Gen // For Gen and its .optional property
 // Ensure Arbitrary and Shrinker protocols are accessible from SwiftQC's core modules
 
 // Define a specific shrinker for Optional values.
