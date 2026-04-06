@@ -1,204 +1,254 @@
 # SwiftQC
 
-**SwiftQC** is a **Swift 6+** property-based testing library designed to unify concepts from QuickCheck, Hedgehog, and modern Swift testing into a single, cohesive framework. 
+**SwiftQC** is a property-based testing framework for Swift 6+ that automatically generates test cases, shrinks failures to minimal counterexamples, and verifies stateful and concurrent systems.
 
-It provides:
-- Composable Generators (`Gen` via **PointFree's `swift-gen`**)
-- Pluggable Shrinkers (`Shrinker`, `Sendable`) for minimal counterexamples
-- An `Arbitrary` protocol (`Sendable`) tying types (`Value: Sendable`) to their default `(Gen, Shrinker)`
-- A Property Runner (`forAll`) with automatic shrinking, seed handling, and seamless **Swift Testing issue integration**
-- **Stateful testing** via `StateModel` protocol and `stateful()` runner with full sequence shrinking support ✅
-- **Parallel testing** via `ParallelModel` protocol and `parallel()` runner (core functionality complete, advanced linearizability features TBD)
+- **Zero external dependencies** — Gen, shrinkers, and Swift Testing integration are all built in
+- **Linux support** — tested on Swift 6.1 and 6.3 via CI
+- **Swift 6 concurrency-native** — `Sendable`-first, works with `async`/`await` and actors throughout
+- **Seamless Swift Testing integration** — failures surface as native `Issue`s with source locations; `FixedSeedTrait` pins seeds for deterministic reproduction
+- **XCTest compatible** — works with both Swift Testing and XCTest
 
 ## Installation
 
-### 📦 Library (Swift Package Manager)
-
-Add SwiftQC to your project:
-
 ```swift
 // Package.swift
-.package(url: "https://github.com/Aristide021/SwiftQC.git", from: "1.0.0"),
+.package(url: "https://github.com/Aristide021/SwiftQC.git", from: "2.0.0")
 ```
 
 Or in Xcode: **File → Add Packages…** and enter the repository URL.
 
-### 🔧 CLI Tool (Development Use)
-
-⚠️ **Current Limitation**: CLI requires full Xcode due to Swift Testing dependencies.
-
-```bash
-# Clone and run locally (recommended for now)
-git clone https://github.com/Aristide021/SwiftQC.git
-cd SwiftQC
-swift run SwiftQCCLI --help
-swift run SwiftQCCLI run --count 100
-swift run SwiftQCCLI interactive
-```
-
-**Note**: We recommend using the library directly in your projects rather than the CLI for production use.
-
-📋 **See [INSTALL.md](INSTALL.md) for detailed installation options and troubleshooting.**
+**Requirements**: Swift 6.0+ · macOS 14+ · iOS 17+ · tvOS 17+ · watchOS 10+ · Linux
 
 ## Quick Start
-
-Import the library and write a property test in your test suite:
-
-```swift
-import SwiftQC
-import Testing // Or XCTest
-
-// In your test file (e.g., MyLibraryTests.swift)
-@Test // Using Swift Testing syntax
-func additionIsCommutative() async {
-  // Test that integer addition is commutative
-  await forAll("Int addition is commutative") { (a: Int, b: Int) in
-    #expect(a + b == b + a)
-    // Or using XCTest:
-    // XCTAssertEqual(a + b, b + a)
-  }
-}
-
-// --- Or using XCTest ---
-// class MyLibraryTests: XCTestCase {
-//   func testAdditionIsCommutative() async {
-//     await forAll("Int addition is commutative") { (a: Int, b: Int) in
-//       XCTAssertEqual(a + b, b + a)
-//     }
-//   }
-// }
-```
-
-Run your tests using the standard command:
-
-```bash
-swift test
-```
-
-SwiftQC's `forAll` function will automatically generate random inputs, run your property, shrink failures to minimal examples, and report results (integrating with Swift Testing's issue system if used).
-
-## Built-in Types Supporting `Arbitrary`
-
-SwiftQC provides `Arbitrary` conformance for many standard Swift types out of the box:
-
-- Numeric: `Int`, `Int8`, `Int16`, `Int32`, `Int64`, `UInt`, `UInt8`, `UInt16`, `UInt32`, `UInt64`, `Float`, `Double`, `CGFloat`, `Decimal`
-- Text: `Character`, `String`, `Unicode.Scalar`
-- Boolean: `Bool`
-- Data: `Data`, `UUID`
-- Collections: `Array<T>`, `Dictionary<K, V>` (via `ArbitraryDictionary<K, V>`), `Set<T>`, `Optional<T>`, `Result<Success, Failure>`
-- Time: `Date` (with reasonable ranges)
-
-## Using `forAll`
-
-SwiftQC provides several overloads of the `forAll` function for different testing scenarios.
-
-### Single Input
-
-For properties involving a single type conforming to `Arbitrary`:
 
 ```swift
 import SwiftQC
 import Testing
 
 @Test
-func stringReversalIdentity() async {
-    await forAll("String reversal identity") { (s: String) in
-        let reversed = String(s.reversed())
-        let backToOriginal = String(reversed.reversed())
-        #expect(backToOriginal == s)
+func additionIsCommutative() async {
+    await forAll("Integer addition is commutative") { (a: Int, b: Int) in
+        #expect(a + b == b + a)
     }
 }
 ```
 
-### Multiple Inputs (Tuples)
+When a property fails, SwiftQC automatically shrinks the input to the smallest value that still fails:
 
-For properties involving multiple `Arbitrary` types, provide the types (`.self`) after the description:
+```
+✅ Property 'Integer addition is commutative' succeeded after 100 iterations.
+```
+
+```
+🔥 Minimal counterexample found: input = -1
+   Error: expected -1 >= 0
+```
+
+## Property Testing
+
+### Single input
 
 ```swift
 @Test
-func stringConcatenationLength() async {
-    await forAll(
-        "String concatenation preserves length", 
-        String.self, String.self
-    ) { (s1: String, s2: String) in
-        let combined = s1 + s2
-        #expect(combined.count == s1.count + s2.count)
+func reversalIsInvolution() async {
+    await forAll("Reversing twice returns original") { (s: String) in
+        #expect(String(s.reversed().reversed()) == s)
     }
 }
 ```
 
-### Dictionary Inputs
-
-A specialized overload handles `Dictionary` properties. You need to provide the `Arbitrary` types for the Key and Value. The Key's `Value` must be `Hashable`.
+### Multiple inputs
 
 ```swift
 @Test
-func dictionaryMerging() async {
-    await forAll(
-        "Dictionary merging combines entries", 
-        String.self,   // Key type
-        Int.self,      // Value type
-        forDictionary: true
-    ) { (dict: [String: Int]) in
-        let emptyDict: [String: Int] = [:]
-        let merged = dict.merging(emptyDict) { (current, _) in current }
-        #expect(merged == dict)
+func concatenationLength() async {
+    await forAll("Concatenation length", String.self, String.self) { s1, s2 in
+        #expect((s1 + s2).count == s1.count + s2.count)
     }
 }
 ```
 
-## Custom `Arbitrary` Types
+### Fixed seed for reproduction
 
-You can make any type `Arbitrary` by implementing the protocol:
+```swift
+// Reproduce a specific failure by pinning the seed
+await forAll("My property", seed: 98765) { (n: Int) in
+    #expect(n >= 0)
+}
+```
+
+### Fixed seed via trait (Swift Testing)
+
+```swift
+// Applies the seed to every forAll call in this test automatically
+@Test(.fixedSeed(12345))
+func deterministicTest() async {
+    await forAll("First property") { (n: Int) in … }
+    await forAll("Second property") { (n: Int) in … }
+}
+```
+
+## Custom Types
+
+Make any type testable by conforming to `Arbitrary`:
 
 ```swift
 struct Point: Arbitrary, Sendable {
     let x: Int
     let y: Int
-    
-    typealias Value = Point
-    
+
     static var gen: Gen<Point> {
         zip(Int.gen, Int.gen).map { Point(x: $0, y: $1) }
     }
-    
+
     static var shrinker: any Shrinker<Point> {
         Shrinkers.map(
-            from: Shrinkers.tuple(Int.shrinker, Int.shrinker),
-            to: { Point(x: $0.0, y: $0.1) },
-            from: { ($0.x, $0.y) }
+            from: Shrinkers.tuple(Shrinkers.int, Shrinkers.int),
+            transform: { Point(x: $0.0, y: $0.1) },
+            reverse: { ($0.x, $0.y) }
         )
+    }
+}
+
+@Test
+func distanceIsCommutative() async {
+    await forAll("Distance is symmetric") { (p1: Point, p2: Point) in
+        #expect(distance(p1, p2) == distance(p2, p1))
     }
 }
 ```
 
-See [Arbitrary.md](Docs/Arbitrary.md) for detailed instructions and examples.
+## Stateful Testing
+
+Stateful testing verifies systems that maintain internal state. SwiftQC generates random command sequences, runs them against your real system, and checks that the actual responses match your model's predictions. When a sequence fails, it shrinks to the minimal reproducing sequence.
+
+```swift
+// 1. Define your model
+struct CounterModel: StateModel {
+    typealias State = Int
+    typealias SUT = Counter
+    typealias CommandVar = CounterCommand
+    typealias ResponseVar = CounterResponse
+    typealias CommandConcrete = CounterCommand
+    typealias ResponseConcrete = CounterResponse
+    typealias ReferenceType = Never
+
+    static var initialState: Int { 0 }
+
+    static func generateCommand(_ state: Int) -> Gen<CounterCommand> {
+        Gen.element(of: [.increment, .decrement, .getValue])!
+    }
+
+    static func runFake(_ cmd: CounterCommand, inState state: Int) 
+        -> Either<Error, (Int, CounterResponse)> 
+    {
+        switch cmd {
+        case .increment: return .right((state + 1, .ack))
+        case .decrement: return .right((state - 1, .ack))
+        case .getValue:  return .right((state, .value(state)))
+        }
+    }
+
+    static func runReal(_ cmd: CounterCommand, sut: Counter) 
+        -> CommandMonad<CounterResponse> 
+    {
+        { try await sut.execute(cmd) }
+    }
+    // ...
+}
+
+// 2. Run it
+@Test
+func counterBehavesCorrectly() async {
+    let result = await stateful(
+        "Counter maintains consistency",
+        sutFactory: { Counter() },
+        modelType: CounterModel.self
+    )
+    guard case .succeeded = result else {
+        Issue.record("Stateful test failed")
+        return
+    }
+}
+```
+
+## Parallel Testing
+
+Parallel testing discovers race conditions by executing commands concurrently and detecting divergences from the model's predictions.
+
+```swift
+@Test
+func counterIsConcurrencySafe() async {
+    let result = await parallel(
+        "Counter is safe under concurrent access",
+        threads: 2,
+        forks: 20,
+        modelType: ConcurrentCounterModel.self,
+        sutFactory: { AtomicCounter() }
+    ) { executionResult in
+        // Assert any invariants on the execution result
+        for event in executionResult.events where event.sutError != nil {
+            throw event.sutError!
+        }
+    }
+    guard case .succeeded = result else {
+        Issue.record("Parallel test falsified")
+        return
+    }
+}
+```
+
+## Built-in Arbitrary Types
+
+SwiftQC ships conformances for a wide range of standard library and Foundation types:
+
+| Category | Types |
+|----------|-------|
+| Integers | `Int`, `Int8`, `Int16`, `Int32`, `Int64`, `UInt`, `UInt8`, `UInt16`, `UInt32`, `UInt64` |
+| Floats | `Float`, `Double`, `CGFloat`, `Decimal`, `Float16` (arm64) |
+| Text | `String`, `Character`, `Unicode.Scalar` |
+| Boolean | `Bool` |
+| Collections | `Array<T>`, `Dictionary<K,V>`, `Set<T>`, `Optional<T>`, `Result<S,F>`, `ContiguousArray<T>` |
+| Ranges | `Range<Int>`, `ClosedRange<Int>` |
+| Foundation | `Date`, `DateComponents`, `Data`, `UUID`, `URL`, `Decimal` |
+| SIMD (arm64) | via `SIMD2Arbitrary<Scalar>`, `SIMD3Arbitrary`, `SIMD4Arbitrary` |
+
+## Generators
+
+Generators can be composed and combined independently of `Arbitrary`:
+
+```swift
+// Ranges
+let smallInt = Gen.int(in: 1...100)
+let probability = Gen.float(in: 0.0...1.0)
+
+// Collections
+let shortString = Gen.string(of: Gen.int(in: 1...10), from: Gen.alphanumericCharacter)
+let nonEmptyArray = Gen.array(of: Gen.int(in: 0...99), count: Gen.int(in: 1...20))
+
+// Weighted choice
+let skewed = Gen.frequency([
+    (9, Gen.int(in: 0...100)),
+    (1, Gen.pure(Int.max))
+])
+
+// SIMD (arm64)
+let point = Gen.simd2(in: -1.0...1.0)         // SIMD2<Float> in a square
+let onCircle = Gen.unitCircle                   // unit circle rejection sampling
+let inSphere = Gen.unitSphere                   // unit sphere rejection sampling
+```
 
 ## Examples
 
-Explore **hands-on examples** in the [`Examples/` directory](Examples/):
+The [`Examples/` directory](Examples/) contains complete runnable packages:
 
-- **[BasicUsage](Examples/BasicUsage/)** - Property testing fundamentals, custom types, shrinking
-- **[StatefulExample](Examples/StatefulExample/)** - Testing state machines, command sequences  
-- **[ParallelExample](Examples/ParallelExample/)** - Concurrent testing, race condition detection
-
-Each example is a complete Swift package you can build and run:
+- **[BasicUsage](Examples/BasicUsage/)** — `forAll`, custom types, shrinking, seed reproduction
+- **[StatefulExample](Examples/StatefulExample/)** — state machine modeling, command shrinking
+- **[ParallelExample](Examples/ParallelExample/)** — concurrent testing, divergence detection
 
 ```bash
 cd Examples/BasicUsage && swift test
 ```
-
-## Documentation
-
-Explore the **`Docs/` directory** for comprehensive documentation:
-
-- [GettingStarted.md](Docs/GettingStarted.md) - A complete guide to using SwiftQC
-- [Arbitrary.md](Docs/Arbitrary.md) - Creating custom `Arbitrary` types
-- [Generators.md](Docs/Generators.md) - Working with and composing generators
-- [Shrinkers.md](Docs/Shrinkers.md) - Understanding shrinking for minimal counterexamples
-- [Stateful.md](Docs/Stateful.md) - Testing stateful systems
-- [Parallel.md](Docs/Parallel.md) - Testing concurrent systems
-- [Integration.md](Docs/Integration.md) - Integration with Swift Testing
 
 ## License
 
