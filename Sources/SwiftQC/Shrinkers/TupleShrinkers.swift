@@ -95,5 +95,111 @@ public struct QuintupleShrinker<A, B, C, D, E>: Shrinker {
     }
 }
 
-// To be added to Sources/SwiftQC/Shrinkers/BuiltinShrinkers.swift (Shrinkers enum) for convenience:
-// Once we validate the logic for tuple shrinking is validated for these manual implementations, refactoring this to utilize swift-gen zip variants or automated code generation for tuple shrinkers is a future enhancement.
+// MARK: - 6-element through 9-element tuple shrinkers
+
+public struct SextupleShrinker<A, B, C, D, E, F>: Shrinker {
+    public typealias Value = (A, B, C, D, E, F)
+    private let sA: any Shrinker<A>; private let sB: any Shrinker<B>; private let sC: any Shrinker<C>
+    private let sD: any Shrinker<D>; private let sE: any Shrinker<E>; private let sF: any Shrinker<F>
+
+    public init(_ sA: any Shrinker<A>, _ sB: any Shrinker<B>, _ sC: any Shrinker<C>,
+                _ sD: any Shrinker<D>, _ sE: any Shrinker<E>, _ sF: any Shrinker<F>) {
+        self.sA = sA; self.sB = sB; self.sC = sC; self.sD = sD; self.sE = sE; self.sF = sF
+    }
+
+    public func shrink(_ v: Value) -> [Value] {
+        var s: [Value] = []
+        let (a, b, c, d, e, f) = v
+        sA.shrink(a).forEach { s.append(($0, b, c, d, e, f)) }
+        sB.shrink(b).forEach { s.append((a, $0, c, d, e, f)) }
+        sC.shrink(c).forEach { s.append((a, b, $0, d, e, f)) }
+        sD.shrink(d).forEach { s.append((a, b, c, $0, e, f)) }
+        sE.shrink(e).forEach { s.append((a, b, c, d, $0, f)) }
+        sF.shrink(f).forEach { s.append((a, b, c, d, e, $0)) }
+        return s
+    }
+}
+
+public struct SeptupleShrinker<A, B, C, D, E, F, G>: Shrinker {
+    public typealias Value = (A, B, C, D, E, F, G)
+    private let sA: any Shrinker<A>; private let sB: any Shrinker<B>; private let sC: any Shrinker<C>
+    private let sD: any Shrinker<D>; private let sE: any Shrinker<E>; private let sF: any Shrinker<F>
+    private let sG: any Shrinker<G>
+
+    public init(_ sA: any Shrinker<A>, _ sB: any Shrinker<B>, _ sC: any Shrinker<C>,
+                _ sD: any Shrinker<D>, _ sE: any Shrinker<E>, _ sF: any Shrinker<F>,
+                _ sG: any Shrinker<G>) {
+        self.sA = sA; self.sB = sB; self.sC = sC; self.sD = sD
+        self.sE = sE; self.sF = sF; self.sG = sG
+    }
+
+    public func shrink(_ v: Value) -> [Value] {
+        var s: [Value] = []
+        let (a, b, c, d, e, f, g) = v
+        sA.shrink(a).forEach { s.append(($0, b, c, d, e, f, g)) }
+        sB.shrink(b).forEach { s.append((a, $0, c, d, e, f, g)) }
+        sC.shrink(c).forEach { s.append((a, b, $0, d, e, f, g)) }
+        sD.shrink(d).forEach { s.append((a, b, c, $0, e, f, g)) }
+        sE.shrink(e).forEach { s.append((a, b, c, d, $0, f, g)) }
+        sF.shrink(f).forEach { s.append((a, b, c, d, e, $0, g)) }
+        sG.shrink(g).forEach { s.append((a, b, c, d, e, f, $0)) }
+        return s
+    }
+}
+
+public struct OctupleShrinker<A, B, C, D, E, F, G, H>: Shrinker {
+    public typealias Value = (A, B, C, D, E, F, G, H)
+    private let sA: any Shrinker<A>; private let sB: any Shrinker<B>; private let sC: any Shrinker<C>
+    private let sD: any Shrinker<D>; private let sE: any Shrinker<E>; private let sF: any Shrinker<F>
+    private let sG: any Shrinker<G>; private let sH: any Shrinker<H>
+
+    public init(_ sA: any Shrinker<A>, _ sB: any Shrinker<B>, _ sC: any Shrinker<C>,
+                _ sD: any Shrinker<D>, _ sE: any Shrinker<E>, _ sF: any Shrinker<F>,
+                _ sG: any Shrinker<G>, _ sH: any Shrinker<H>) {
+        self.sA = sA; self.sB = sB; self.sC = sC; self.sD = sD
+        self.sE = sE; self.sF = sF; self.sG = sG; self.sH = sH
+    }
+
+    public func shrink(_ v: Value) -> [Value] {
+        var s: [Value] = []
+        let (a, b, c, d, e, f, g, h) = v
+        sA.shrink(a).forEach { s.append(($0, b, c, d, e, f, g, h)) }
+        sB.shrink(b).forEach { s.append((a, $0, c, d, e, f, g, h)) }
+        sC.shrink(c).forEach { s.append((a, b, $0, d, e, f, g, h)) }
+        sD.shrink(d).forEach { s.append((a, b, c, $0, e, f, g, h)) }
+        sE.shrink(e).forEach { s.append((a, b, c, d, $0, f, g, h)) }
+        sF.shrink(f).forEach { s.append((a, b, c, d, e, $0, g, h)) }
+        sG.shrink(g).forEach { s.append((a, b, c, d, e, f, $0, h)) }
+        sH.shrink(h).forEach { s.append((a, b, c, d, e, f, g, $0)) }
+        return s
+    }
+}
+
+public struct NonupleShrinker<A, B, C, D, E, F, G, H, I>: Shrinker {
+    public typealias Value = (A, B, C, D, E, F, G, H, I)
+    private let sA: any Shrinker<A>; private let sB: any Shrinker<B>; private let sC: any Shrinker<C>
+    private let sD: any Shrinker<D>; private let sE: any Shrinker<E>; private let sF: any Shrinker<F>
+    private let sG: any Shrinker<G>; private let sH: any Shrinker<H>; private let sI: any Shrinker<I>
+
+    public init(_ sA: any Shrinker<A>, _ sB: any Shrinker<B>, _ sC: any Shrinker<C>,
+                _ sD: any Shrinker<D>, _ sE: any Shrinker<E>, _ sF: any Shrinker<F>,
+                _ sG: any Shrinker<G>, _ sH: any Shrinker<H>, _ sI: any Shrinker<I>) {
+        self.sA = sA; self.sB = sB; self.sC = sC; self.sD = sD
+        self.sE = sE; self.sF = sF; self.sG = sG; self.sH = sH; self.sI = sI
+    }
+
+    public func shrink(_ v: Value) -> [Value] {
+        var s: [Value] = []
+        let (a, b, c, d, e, f, g, h, i) = v
+        sA.shrink(a).forEach { s.append(($0, b, c, d, e, f, g, h, i)) }
+        sB.shrink(b).forEach { s.append((a, $0, c, d, e, f, g, h, i)) }
+        sC.shrink(c).forEach { s.append((a, b, $0, d, e, f, g, h, i)) }
+        sD.shrink(d).forEach { s.append((a, b, c, $0, e, f, g, h, i)) }
+        sE.shrink(e).forEach { s.append((a, b, c, d, $0, f, g, h, i)) }
+        sF.shrink(f).forEach { s.append((a, b, c, d, e, $0, g, h, i)) }
+        sG.shrink(g).forEach { s.append((a, b, c, d, e, f, $0, h, i)) }
+        sH.shrink(h).forEach { s.append((a, b, c, d, e, f, g, $0, i)) }
+        sI.shrink(i).forEach { s.append((a, b, c, d, e, f, g, h, $0)) }
+        return s
+    }
+}
