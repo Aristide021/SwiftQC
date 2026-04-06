@@ -1,7 +1,6 @@
 import XCTest
 @testable import SwiftQC // For ParallelRunnerError, DefaultableResponse etc.
-import Gen
-import Atomics
+import Synchronization
 
 // MARK: - SUT Implementations for Parallel Tests
 
@@ -145,6 +144,10 @@ struct LenientSimpleParallelCounterModel: ParallelModel {
             default: return false
         }
     }
+    
+    static func defaultResponse(for cmd: CommandVar, state: State) -> ResponseVar {
+        return .ackIncrement
+    }
 }
 
 // For ErrorThrowingSUT (strict areResponsesEquivalent, expects SUT to match model perfectly if no error)
@@ -158,7 +161,8 @@ struct ModelForErrorSUT: ParallelModel {
     typealias SUT = ErrorThrowingSUT 
 
     static var initialState: State { 0 }
-    static func generateCommand(_ state: State) -> Gen<CommandVar> { Gen.element(of: [CounterCommand.increment, .getValue]).compactMap { $0 } }
+    // Always generate increment so the ErrorThrowingSUT reliably triggers on the Nth increment
+    static func generateCommand(_ state: State) -> Gen<CommandVar> { .always(.increment) }
     static func generateParallelCommand(_ states: [State]) -> Gen<CommandVar> { generateCommand(states.first ?? initialState) }
     static func shrinkParallelCommand(_ states: [State], _ cmd: CommandVar) -> [CommandVar] { [] }
     static func runFake(_ cmd: CommandVar, inState state: State) -> Either<PreconditionFailure, (State, ResponseVar)> {
@@ -180,6 +184,10 @@ struct ModelForErrorSUT: ParallelModel {
     static func concretizeCommand(_ cmd: CommandVar, resolver: @Sendable (Var<ReferenceType>) -> ReferenceType) -> CommandConcrete { cmd }
     // Strict equivalence for when no error is thrown
     static func areResponsesEquivalent(symbolicResponse: ResponseVar, concreteResponse: ResponseConcrete, resolver: @Sendable (Var<ReferenceType>) -> ReferenceType) -> Bool { symbolicResponse == concreteResponse }
+
+    static func defaultResponse(for cmd: CommandVar, state: State) -> ResponseVar {
+        return .ackIncrement
+    }
 }
 
 // For DivergentSUT (strict areResponsesEquivalent)
@@ -189,7 +197,8 @@ struct ModelForDivergentSUT: ParallelModel {
     typealias ResponseConcrete = CounterResponse; typealias SUT = DivergentSUT
 
     static var initialState: State { 0 }
-    static func generateCommand(_ state: State) -> Gen<CommandVar> { Gen.element(of: [.increment, .getValue, .increment, .getValue]).compactMap{$0} } // Bias towards a few increments then get
+    // Always generate getValue so the DivergentSUT reliably triggers the divergence
+    static func generateCommand(_ state: State) -> Gen<CommandVar> { .always(.getValue) }
     static func generateParallelCommand(_ states: [State]) -> Gen<CommandVar> { generateCommand(states.first ?? initialState) }
     static func shrinkParallelCommand(_ states: [State], _ cmd: CommandVar) -> [CommandVar] { [] }
     static func runFake(_ cmd: CommandVar, inState state: State) -> Either<PreconditionFailure, (State, ResponseVar)> {
@@ -209,18 +218,19 @@ struct ModelForDivergentSUT: ParallelModel {
     static func runCommandMonad<A: Sendable>(_ action: @escaping CommandMonad<A>) -> IOMonad<A> { IOMonad(action) }
     static func concretizeCommand(_ cmd: CommandVar, resolver: @Sendable (Var<ReferenceType>) -> ReferenceType) -> CommandConcrete { cmd }
     static func areResponsesEquivalent(symbolicResponse: ResponseVar, concreteResponse: ResponseConcrete, resolver: @Sendable (Var<ReferenceType>) -> ReferenceType) -> Bool { symbolicResponse == concreteResponse }
+    
+    static func defaultResponse(for cmd: CommandVar, state: State) -> ResponseVar {
+        return .ackIncrement
+    }
 }
 
 
 // MARK: - ParallelTests Suite
-@MainActor
 class ParallelTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        // Ensure CounterResponse has DefaultableResponse conformance available (via import SwiftQC or local definition)
-        // This is to satisfy the ParallelRunner's internal error handling path.
-        let _ = CounterResponse.defaultPlaceholderResponse
+        // ParallelModel now provides defaultResponse method instead of DefaultableResponse protocol
     }
 
     func testParallelCounter_SuccessfulRun_WithLenientModel() async {
@@ -254,20 +264,16 @@ class ParallelTests: XCTestCase {
         await sut.setShouldThrowOnNthIncrement(2) 
         
         let sutFactory: @Sendable () async -> ErrorThrowingSUT = { sut }
-        let propertyBlockEnteredWhenErrorExpected = ManagedAtomic<Bool>(false)
 
         let result = await SwiftQC.parallel(
             "Parallel SUT Error Propagation",
-            threads: 2, forks: 4, 
+            threads: 2, forks: 4,
             modelType: ModelForErrorSUT.self,
             sutFactory: sutFactory
-        ) { @Sendable (executionResult: ParallelExecutionResult<ModelForErrorSUT>) in
-            if executionResult.overallError == nil {
-                propertyBlockEnteredWhenErrorExpected.store(true, ordering: .relaxed)
-            }
+        ) { @Sendable (_: ParallelExecutionResult<ModelForErrorSUT>) in
+            // No-op: the runner detects the SUT error and does not call this block on the initial run.
+            // During shrinking, this block may be called on plans that don't trigger the error.
         }
-
-        XCTAssertFalse(propertyBlockEnteredWhenErrorExpected.load(ordering: .relaxed), "Property block was entered, but runner should have detected an SUT error first.")
 
         guard case .falsified(let execResult, let finalErrorAfterShrinking, let shrinks, _) = result else {
             XCTFail("Expected .falsified TestResult due to SUT error. Got \(result)"); return
@@ -294,20 +300,16 @@ class ParallelTests: XCTestCase {
         await sut.setDivergeOnGetValueAfterIncrements(0) // Diverge on ANY getValue
 
         let sutFactory: @Sendable () async -> DivergentSUT = { sut }
-        let propertyBlockEnteredWhenErrorExpected = ManagedAtomic<Bool>(false)
 
         let result = await SwiftQC.parallel(
             "Parallel Model-SUT Divergence",
-            threads: 2, forks: 5, // More operations to ensure getValue happens
+            threads: 2, forks: 5,
             modelType: ModelForDivergentSUT.self,
             sutFactory: sutFactory
-        ) { @Sendable (executionResult: ParallelExecutionResult<ModelForDivergentSUT>) in
-            if executionResult.overallError == nil {
-                propertyBlockEnteredWhenErrorExpected.store(true, ordering: .relaxed)
-            }
+        ) { @Sendable (_: ParallelExecutionResult<ModelForDivergentSUT>) in
+            // No-op: the runner detects the divergence and does not call this block on the initial run.
+            // During shrinking, this block may be called on plans that don't trigger the error.
         }
-        
-        XCTAssertFalse(propertyBlockEnteredWhenErrorExpected.load(ordering: .relaxed), "Property block was entered, but runner should have detected divergence first.")
 
         guard case .falsified(let execResult, let errorFromTestResult, let shrinks, _) = result else {
             XCTFail("Expected .falsified due to divergence. Got \(result)"); return

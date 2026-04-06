@@ -16,7 +16,7 @@ enum CounterCommand: Sendable, CustomStringConvertible {
 }
 
 // Ensure CounterResponse conforms to DefaultableResponse from SwiftQC module
-enum CounterResponse: Equatable, Sendable, CustomStringConvertible, DefaultableResponse {
+enum CounterResponse: Equatable, Sendable, CustomStringConvertible {
     case ackIncrement
     case value(Int)
 
@@ -26,6 +26,5 @@ enum CounterResponse: Equatable, Sendable, CustomStringConvertible, DefaultableR
         case .value(let v): return "value(\(v))"
         }
     }
-    // Conformance to DefaultableResponse
-    static var defaultPlaceholderResponse: CounterResponse { .ackIncrement }
+    // DefaultableResponse no longer needed - replaced with ParallelModel.defaultResponse
 }

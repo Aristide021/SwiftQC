@@ -1,4 +1,3 @@
-import Gen
 
 // IO struct should be public if used across modules, and A should be Sendable if IO instances are passed around.
 public struct IOMonad<A: Sendable> { // Made A Sendable here
@@ -13,10 +12,25 @@ public struct IOMonad<A: Sendable> { // Made A Sendable here
 /// A protocol that extends `StateModel` for testing concurrent systems.
 ///
 /// `ParallelModel` allows generating commands that can be run in parallel across
-/// multiple threads or tasks, and includes mechanisms for checking linearizability.
+/// multiple threads or tasks and verifying that the SUT's responses are consistent
+/// with the model's predictions.
+///
+/// ## Divergence detection — simplified model
+///
+/// The parallel runner uses a **simplified divergence model**, not true linearizability
+/// checking. Each SUT response is compared against what the model predicts starting from
+/// the *initial* state for that virtual thread, independent of concurrent interleaving.
+/// This means `areResponsesEquivalent` (inherited from `StateModel`) must be tolerant of
+/// valid concurrent outcomes — for example, accepting a range of possible values rather
+/// than a single deterministic one. Using a lenient, type-level comparison is the
+/// recommended default for most parallel models.
+///
+/// True linearizability — verifying that *some* valid sequential ordering of the
+/// concurrent commands explains all observed SUT responses — is a significantly harder
+/// algorithm and is out of scope for this release.
 ///
 /// Conforming types must ensure their `State` (from `StateModel`) is `Comparable`
-/// to support certain parallel testing algorithms (e.g., state comparison in histories).
+/// to support parallel state comparison in execution histories.
 public protocol ParallelModel: StateModel where State: Comparable {
     // Note: `CommandVar` and `ReferenceType` are inherited from `StateModel`.
 
@@ -43,6 +57,15 @@ public protocol ParallelModel: StateModel where State: Comparable {
     /// - Parameter action: The `CommandMonad` to convert.
     /// - Returns: An `IOMonad` action.
     static func runCommandMonad<A: Sendable>(_ action: @escaping CommandMonad<A>) -> IOMonad<A> // ADDED @escaping here
+    
+    /// Provides a default response for handling planning errors.
+    /// This is used when model preconditions fail during execution to create placeholder events.
+    ///
+    /// - Parameters:
+    ///   - cmd: The command that failed preconditions.
+    ///   - state: The state at which the command failed.
+    /// - Returns: A default response of the model's ResponseVar type.
+    static func defaultResponse(for cmd: CommandVar, state: State) -> ResponseVar
 }
 
 // Default implementation for shrinkParallelCommand to make it optional.

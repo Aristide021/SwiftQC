@@ -8,15 +8,33 @@
 
 // File: Sources/SwiftQC/Parallel/ParallelRunner.swift
 
-import Gen
 #if canImport(Testing)
 import Testing // For Issue.record, Comment, SourceLocation
 #endif
-import Atomics
+import Foundation // For NSLock
 
-public protocol DefaultableResponse {
-    static var defaultPlaceholderResponse: Self { get }
+// MARK: - Early Exit Flag
+// A lock-protected boolean flag shared across concurrent task closures.
+// When one task hits a SUT error it sets this flag; other tasks check it
+// before starting their expensive SUT call and bail immediately if set.
+// NSLock is used instead of Synchronization.Atomic (macOS 15+) so the
+// implementation stays compatible with the macOS 14 / iOS 17 deployment target.
+// Lock acquisition overhead (~10 ns) is negligible versus the SUT call avoided.
+// @unchecked Sendable is safe because all mutation is serialised through the lock.
+private final class EarlyExitFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isSet = false
+
+    var isSet: Bool {
+        lock.withLock { _isSet }
+    }
+
+    func set() {
+        lock.withLock { _isSet = true }
+    }
 }
+
+// DefaultableResponse protocol removed - now using ParallelModel.defaultResponse requirement
 
 // MARK: - Top-Level Helper Actors
 
@@ -69,12 +87,11 @@ private actor Orchestrator<Model: ParallelModel> where
                 modelStates[virtualThreadId] = nextModelState
                 opIdCounter += 1
             case .left:
-                print("  Planning: Precondition failed for symbolic \(symbolicCmd) on vThread \(virtualThreadId). Retrying.")
                 continue
             }
         }
         if opIdCounter < totalOps {
-            print("Warning: Orchestrator only planned \(opIdCounter)/\(totalOps) operations.")
+            // Silently accept partial plans; the runner handles empty/short plans gracefully.
         }
         return plannedOpsForSUT
     }
@@ -92,10 +109,12 @@ private actor SUTReferenceManager<Model: ParallelModel> where Model.ReferenceTyp
     private var refMap: [Var<Model.ReferenceType>: Model.ReferenceType] = [:]
 
     func getResolver() -> @Sendable (Var<Model.ReferenceType>) -> Model.ReferenceType {
-        let capturedMap = self.refMap
+        // Get a fresh snapshot of the current reference map
+        // This provides better consistency than long-lived captured maps
+        let currentRefs = self.refMap
         return { symbolicVar in
-            guard let concreteRef = capturedMap[symbolicVar] else {
-                fatalError("SUT Task Resolver: No concrete reference for symbolic Var \(symbolicVar.id). Available: \(capturedMap.keys.map(\.id))")
+            guard let concreteRef = currentRefs[symbolicVar] else {
+                fatalError("SUT Task Resolver: No concrete reference for symbolic Var \(symbolicVar.id). Available: \(currentRefs.keys.map(\.id))")
             }
             return concreteRef
         }
@@ -112,7 +131,22 @@ private actor SUTReferenceManager<Model: ParallelModel> where Model.ReferenceTyp
 
 // MARK: - Main Parallel Runner Function
 
-public func parallel<Model: ParallelModel, SUT_Runner>(
+/// Runs a parallel property-based test against a concurrent system under test.
+///
+/// Commands are planned using the model's initial state per virtual thread, then dispatched
+/// concurrently to the real SUT. After execution, each SUT response is compared against the
+/// model's prediction using `Model.areResponsesEquivalent`.
+///
+/// - Note: **Simplified divergence model.** This runner does *not* implement true
+///   linearizability checking. It compares each SUT response against what the model predicts
+///   starting from the *initial* state for that virtual thread — not from the true
+///   concurrently-interleaved state that actually occurred. As a result,
+///   `areResponsesEquivalent` must account for valid concurrent interleavings (e.g., by
+///   accepting a range of responses rather than a single expected value). Verifying that
+///   *some* valid sequential ordering of the concurrent commands explains all observed
+///   responses — true linearizability — is a significantly harder algorithm and is not
+///   implemented in this release.
+public func parallel<Model: ParallelModel & Sendable, SUT_Runner>(
     _ propertyName: String,
     threads: Int = 2,
     forks: Int = 10,
@@ -141,7 +175,7 @@ public func parallel<Model: ParallelModel, SUT_Runner>(
         effectiveSeed = localRng.next()             // Call next() on the mutable instance
     }
 
-    print("Parallel Test: '\(propertyName)' starting. Seed: \(effectiveSeed), Target SUT Threads: \(threads), Target Operations: \(forks)")
+    // Test initialization - could be logged via reporter if needed
 
     let orchestrator = Orchestrator<Model>(threads: threads, initialSeed: effectiveSeed)
     let sutRefManager = SUTReferenceManager<Model>()
@@ -149,9 +183,7 @@ public func parallel<Model: ParallelModel, SUT_Runner>(
 
     let initialCommandPlan = await orchestrator.planOperations(totalOps: forks)
     
-    if initialCommandPlan.isEmpty && forks > 0 {
-        print("Warning: Initial command plan is empty after planning \(forks) ops. All model preconditions might have failed.")
-    }
+    // Command plan validation - empty plans will be handled by property execution
 
     var executionResultAfterRunner = await executeParallelRunInternal(
         commandPlan: initialCommandPlan,
@@ -168,30 +200,84 @@ public func parallel<Model: ParallelModel, SUT_Runner>(
     if errorDetectedByRunner == nil { // Only run the property if no error was detected
         do {
             try await property(executionResultAfterRunner)
-            print("[parallel func] Property block executed successfully.")
+            // Property executed successfully
         } catch {
-            print("Property '\(propertyName)' threw an error: \(error.localizedDescription)")
             finalErrorToReport = error // Update to the error from the property
             executionResultAfterRunner.overallError = error // Update the result struct
         }
-    } else {
-        print("[parallel func] Condition 'errorDetectedByRunner == nil' is FALSE. Skipping property block.")
     }
 
     if let actualFailureError = finalErrorToReport {
-        // Report the failure and handle shrinking logic
-        print("[parallel func] Returning .falsified with error: \(actualFailureError)")
-        return .falsified(value: executionResultAfterRunner, error: actualFailureError, shrinks: 0, seed: effectiveSeed)
+        // Handle shrinking logic
+        reporter.reportFailure(description: propertyName, input: initialCommandPlan, error: actualFailureError, file: file, line: line)
+        
+        let commandLog = await orchestrator.getCommandLogForShrinking()
+        let shrinkCandidates = generateParallelShrinkCandidates(for: commandLog, modelType: Model.self)
+        
+        var shrinkCount = 0
+        var minimalPlan = commandLog
+        var minimalResult = executionResultAfterRunner
+        var minimalError = actualFailureError
+        
+        for candidate in shrinkCandidates {
+            guard !Task.isCancelled else { break }
+            // Reset SUT reference manager for each shrinking attempt
+            await sutRefManager.reset()
+            
+            let candidateResult = await executeParallelRunInternal(
+                commandPlan: candidate,
+                modelType: Model.self,
+                passedSutFactory: factoryToPass,
+                sutRefManager: sutRefManager,
+                orchestrator: orchestrator,
+                threads: threads
+            )
+            
+            var candidateError: Error? = candidateResult.overallError
+            
+            // Test property on candidate if no runner error
+            if candidateError == nil {
+                do {
+                    try await property(candidateResult)
+                } catch {
+                    candidateError = error
+                }
+            }
+            
+            // If candidate also fails, it's a smaller counterexample
+            if let candidateFailureError = candidateError {
+                reporter.reportShrinkProgress(from: minimalPlan, to: candidate)
+                minimalPlan = candidate
+                // Propagate the failure error into the result so callers see a consistent overallError
+                var updatedResult = candidateResult
+                updatedResult.overallError = candidateFailureError
+                minimalResult = updatedResult
+                minimalError = candidateFailureError
+                shrinkCount += 1
+            }
+        }
+        
+        // Report final minimal counterexample
+        reporter.reportFinalCounterexample(description: propertyName, input: minimalPlan, error: minimalError, file: file, line: line)
+        
+        // Record issue for Swift Testing integration (only when running inside a Swift Testing test)
+        let failureComment = "Minimal failing parallel command sequence for '\(propertyName)' (length \(minimalPlan.count)). Seed: \(effectiveSeed)."
+        #if canImport(Testing)
+        if Test.current != nil {
+            Issue.record(minimalError, Comment(rawValue: failureComment), sourceLocation: SourceLocation(fileID: String(describing: file), filePath: String(describing: file), line: Int(line), column: 0))
+        }
+        #endif
+        
+        return .falsified(value: minimalResult, error: minimalError, shrinks: shrinkCount, seed: effectiveSeed)
     } else {
         // No errors from runner or property.
-        print("[parallel func] Returning .succeeded")
         reporter.reportSuccess(description: propertyName, iterations: forks)
         return .succeeded(testsRun: forks)
     }
 }
 
 // Helper for generating shrink candidates for parallel command plans
-private func generateParallelShrinkCandidates<Model: ParallelModel>(
+private func generateParallelShrinkCandidates<Model: ParallelModel & Sendable>(
     for commandPlan: [(opId: Int, symbolic: Model.CommandVar, virtualThreadId: Int)],
     modelType: Model.Type
 ) -> [[(opId: Int, symbolic: Model.CommandVar, virtualThreadId: Int)]] {
@@ -221,7 +307,7 @@ private func generateParallelShrinkCandidates<Model: ParallelModel>(
 }
 
 // MARK: - Internal Execution Helper
-private func executeParallelRunInternal<Model: ParallelModel, SUT_Runner>(
+private func executeParallelRunInternal<Model: ParallelModel & Sendable, SUT_Runner>(
     commandPlan: [(opId: Int, symbolic: Model.CommandVar, virtualThreadId: Int)],
     modelType: Model.Type,
     passedSutFactory: @Sendable () async -> SUT_Runner,
@@ -238,12 +324,27 @@ private func executeParallelRunInternal<Model: ParallelModel, SUT_Runner>(
           SUT_Runner: Sendable,
           Model.SUT == SUT_Runner
 {
+    let initialModelStatesForRun = await orchestrator.getInitialModelStates()
+
+    guard !Task.isCancelled else {
+        return ParallelExecutionResult<Model>(
+            initialModelStates: initialModelStatesForRun,
+            events: [],
+            finalModelStates: initialModelStatesForRun,
+            overallError: nil
+        )
+    }
+
     let sut = await passedSutFactory()
-    
+
     var eventHistory: [ParallelEvent<Model>] = []
     var overallErrorInternal: Error? = nil
-    
-    let initialModelStatesForRun = await orchestrator.getInitialModelStates()
+
+    let _modelType: Model.Type = Model.self
+    // Shared atomic flag: the first task to hit a SUT error sets this, causing
+    // all other tasks that haven't yet started their expensive SUT call to bail
+    // immediately — no actor hop required, no suspension point needed.
+    let earlyExitFlag = EarlyExitFlag()
 
     await withTaskGroup(of: ParallelEvent<Model>.self) { group in
         for plannedOp in commandPlan {
@@ -252,25 +353,19 @@ private func executeParallelRunInternal<Model: ParallelModel, SUT_Runner>(
             let virtualThreadIdForModel = plannedOp.virtualThreadId
 
             group.addTask {
-                // FIX: taskLocalModelState and taskLocalModelRefMap changed to 'let'
                 let taskLocalModelState = initialModelStatesForRun[virtualThreadIdForModel]
-                let taskLocalModelRefMap: [Var<Model.ReferenceType>: Model.ReferenceType] = [:] 
-                
-                // This resolver is local to the task.
-                // For P1, taskLocalModelRefMap is empty. If symbolicCmd contains model-generated Vars
-                // that need resolving *before* runFake, this would fail unless they are globally known.
-                // This path is mainly for the dummyConcreteCmd in the error case.
+                let taskLocalModelRefMap: [Var<Model.ReferenceType>: Model.ReferenceType] = [:]
+
                 let taskLocalModelResolver: @Sendable (Var<Model.ReferenceType>) -> Model.ReferenceType = { vSym in
-                     guard let cRef = taskLocalModelRefMap[vSym] else { 
-                        // This fatalError will trigger if symbolicCmd (in error case below) has unresolved Vars
+                     guard let cRef = taskLocalModelRefMap[vSym] else {
                         fatalError("Task local model resolver fail for Var \(vSym.id). Task local map is empty.")
                      }
                      return cRef
                 }
 
                 let modelStateBeforeOp = taskLocalModelState
-                let fakeRunResult = Model.runFake(symbolicCmd, inState: modelStateBeforeOp)
-                
+                let fakeRunResult = _modelType.runFake(symbolicCmd, inState: modelStateBeforeOp)
+
                 let modelResponseOp: Model.ResponseVar
                 let modelStateAfterOp: Model.State
 
@@ -280,41 +375,47 @@ private func executeParallelRunInternal<Model: ParallelModel, SUT_Runner>(
                     modelResponseOp = response
                 case .left(let precondFailure):
                     let err = ParallelRunnerError(message: "Model Inconsistency: Planned op \(symbolicCmd) opId \(opId) failed model precondition during SUT phase. Error: \(precondFailure)")
-                    let dummyConcreteCmd = Model.concretizeCommand(symbolicCmd, resolver: taskLocalModelResolver) 
-
-                    let dummyModelResponse: Model.ResponseVar 
-                    if let defaultResponseProvider = Model.self as? any DefaultableResponse.Type, // Changed DefaultableResponseType to DefaultableResponse
-                       let defaultResponse = defaultResponseProvider.defaultPlaceholderResponse as? Model.ResponseVar { // Changed defaultResponse to defaultPlaceholderResponse
-                        dummyModelResponse = defaultResponse
-                    } else {
-                         fatalError("Model.ResponseVar for opId \(opId) cannot be initialized for error event. Model type: \(Model.self) (for symbolic cmd: \(symbolicCmd)) does not conform to DefaultableResponseType or it's not providing the correct ResponseVar type.")
-                    }
+                    let dummyConcreteCmd = _modelType.concretizeCommand(symbolicCmd, resolver: taskLocalModelResolver)
+                    let dummyModelResponse = _modelType.defaultResponse(for: symbolicCmd, state: modelStateBeforeOp)
                     return ParallelEvent(opId: opId, virtualThreadId: virtualThreadIdForModel, symbolicCommand: symbolicCmd,
                                          concreteCommand: dummyConcreteCmd, modelResponse: dummyModelResponse,
                                          actualResponse: nil, modelStateBefore: modelStateBeforeOp,
                                          modelStateAfter: modelStateBeforeOp, sutError: err)
                 }
-                
+
                 let sutOpResolver = await sutRefManager.getResolver()
-                let concreteCommand = Model.concretizeCommand(symbolicCmd, resolver: sutOpResolver)
+                let concreteCommand = _modelType.concretizeCommand(symbolicCmd, resolver: sutOpResolver)
+
+                // Fast early-exit: if another task already found a SUT error, skip the
+                // expensive SUT call entirely. Return a placeholder event so the task group
+                // can drain cleanly; these events are filtered out in error-detection passes.
+                guard !earlyExitFlag.isSet else {
+                    let dummyModelResponse = _modelType.defaultResponse(for: symbolicCmd, state: modelStateBeforeOp)
+                    return ParallelEvent(
+                        opId: opId, virtualThreadId: virtualThreadIdForModel, symbolicCommand: symbolicCmd,
+                        concreteCommand: concreteCommand, modelResponse: dummyModelResponse,
+                        actualResponse: nil, modelStateBefore: modelStateBeforeOp,
+                        modelStateAfter: modelStateAfterOp, sutError: CancellationError()
+                    )
+                }
 
                 var actualSutResponse: Model.ResponseConcrete? = nil
                 var sutError: Error? = nil
                 do {
-                    let monad = Model.runReal(concreteCommand, sut: sut)
-                    let ioAction = Model.runCommandMonad(monad)
+                    let monad = _modelType.runReal(concreteCommand, sut: sut)
+                    let ioAction = _modelType.runCommandMonad(monad)
                     actualSutResponse = try await ioAction.run()
 
                     if let resp = actualSutResponse {
-                        let newSutRefs = Model.extractNewReferences(responseVar: modelResponseOp, responseConcrete: resp)
+                        let newSutRefs = _modelType.extractNewReferences(responseVar: modelResponseOp, responseConcrete: resp)
                         await sutRefManager.store(newRefs: newSutRefs)
                     }
                 } catch {
+                    // Signal all other tasks to skip their SUT calls
+                    earlyExitFlag.set()
                     sutError = error
-                    // Added diagnostic logging for SUT errors
-                    print("[PID:\(opId)] SUT Execution Error Caught: \(error)")
                 }
-                
+
                 return ParallelEvent(
                     opId: opId, virtualThreadId: virtualThreadIdForModel, symbolicCommand: symbolicCmd,
                     concreteCommand: concreteCommand, modelResponse: modelResponseOp,
@@ -324,7 +425,7 @@ private func executeParallelRunInternal<Model: ParallelModel, SUT_Runner>(
                 )
             }
         }
-        
+
         var collectedEvents: [ParallelEvent<Model>] = []
         for await event in group {
             collectedEvents.append(event)
@@ -353,18 +454,17 @@ private func executeParallelRunInternal<Model: ParallelModel, SUT_Runner>(
     // --- Determine overallErrorInternal ---
     overallErrorInternal = nil // Reset before checking
 
-    // Pass 1: Check for actual SUT runtime errors from events
+    // Pass 1: Check for actual SUT runtime errors from events.
+    // CancellationError events are early-exit placeholders from tasks that were
+    // skipped via the atomic flag — they are not real failures and must be ignored.
     for event in eventHistory {
         if let sutErr = event.sutError {
-            // Ignore "Model Inconsistency" as it's a runner-internal planning/simulation issue,
-            // not a direct SUT operational failure we want to prioritize for this check.
+            if sutErr is CancellationError { continue }
             if let runnerErr = sutErr as? ParallelRunnerError, runnerErr.message.contains("Model Inconsistency") {
-                continue // This isn't a primary SUT failure for this pass
+                continue
             }
-            // This is a direct SUT runtime error. This is the highest priority error.
             overallErrorInternal = sutErr
-            print("[executeParallelRunInternal] Prioritized SUT Error: \(sutErr) from OpId \(event.opId)")
-            break // Found the first critical SUT error
+            break
         }
     }
 
@@ -376,12 +476,10 @@ private func executeParallelRunInternal<Model: ParallelModel, SUT_Runner>(
                 let sutResolverForEquivalence = await sutRefManager.getResolver()
                 if !Model.areResponsesEquivalent(symbolicResponse: event.modelResponse, concreteResponse: actualResp, resolver: sutResolverForEquivalence) {
                     overallErrorInternal = ParallelRunnerError(message: "Parallel Divergence: OpId \(event.opId), Cmd \(event.concreteCommand), ModelResp \(event.modelResponse), SUTResp \(actualResp)")
-                    print("[executeParallelRunInternal] Detected Divergence: \(overallErrorInternal!)")
                     break // Found the first divergence
                 }
             } else { // No SUT error, but actualResponse is nil
                 overallErrorInternal = ParallelRunnerError(message: "Parallel Critical: Nil SUT response without error for OpId \(event.opId), Cmd \(event.concreteCommand)")
-                print("[executeParallelRunInternal] Detected Critical Nil Response: \(overallErrorInternal!)")
                 break // Found the first critical nil response
             }
         }
