@@ -14,7 +14,6 @@ typealias SwiftTestingSourceLocation = Testing.SourceLocation
 typealias SwiftTestingIssue = Testing.Issue
 #endif
 
-import Gen
 
 public struct TestFailureError: Error, CustomStringConvertible, Sendable {
     public let message: String
@@ -27,20 +26,29 @@ private func suppressShrinkFailures<T>(
     _ operation: () async throws -> T
 ) async -> (result: Result<T, Error>, hasSuppressedFailures: Bool) {
     #if canImport(Testing)
-    // Use Swift Testing's suppression mechanism
-    var capturedResult: Result<T, Error>!
-    
-    await withKnownIssue(isIntermittent: true) {
+    // Use Swift Testing's suppression mechanism only when inside a Swift Testing test context.
+    // withKnownIssue will crash if called outside a test (e.g., from XCTest or CLI).
+    if Test.current != nil {
+        var capturedResult: Result<T, Error>!
+        await withKnownIssue(isIntermittent: true) {
+            do {
+                let value = try await operation()
+                capturedResult = .success(value)
+            } catch {
+                capturedResult = .failure(error)
+            }
+        }
+        let hasSuppressedFailures = capturedResult != nil && capturedResult.isFailure
+        return (capturedResult, hasSuppressedFailures)
+    } else {
+        // Outside Swift Testing: silently capture failures
         do {
             let value = try await operation()
-            capturedResult = .success(value)
+            return (.success(value), false)
         } catch {
-            capturedResult = .failure(error)
+            return (.failure(error), true)
         }
     }
-    
-    let hasSuppressedFailures = capturedResult != nil && capturedResult.isFailure
-    return (capturedResult, hasSuppressedFailures)
     #else
     // CLI mode: silently capture failures without reporting
     do {
@@ -99,12 +107,25 @@ public func forAll<Input: Arbitrary>( // Arbitrary.Value is Sendable via protoco
     if let providedSeed = seed {
         effectiveSeed = providedSeed
     } else {
+        #if canImport(Testing)
+        if let traitSeed = FixedSeedTrait.currentSeed {
+            effectiveSeed = traitSeed
+        } else {
+            var localSystemRng = SystemRandomNumberGenerator()
+            effectiveSeed = localSystemRng.next()
+        }
+        #else
         var localSystemRng = SystemRandomNumberGenerator()
         effectiveSeed = localSystemRng.next()
+        #endif
     }
     var xoshiroRng = Xoshiro(seed: effectiveSeed)
 
     for testIndex in 0..<count {
+        if Task.isCancelled {
+            reporter.reportSuccess(description: description, iterations: testIndex)
+            return .succeeded(testsRun: testIndex)
+        }
         let currentInput: Input.Value = Input.gen.run(using: &xoshiroRng)
         do {
             try await property(currentInput)
@@ -150,6 +171,7 @@ private func shrink<ValueParameter: Sendable, ShrinkerType: Shrinker>(
     print("Shrinking '\(description)': initial failing value \(currentBestFailure) with error: \(errorForCurrentBest.localizedDescription)")
     var madeProgressInOuterLoop = true
     while madeProgressInOuterLoop {
+        guard !Task.isCancelled else { break }
         madeProgressInOuterLoop = false
         let candidates = shrinker.shrink(currentBestFailure)
         if candidates.isEmpty { break }
@@ -187,16 +209,20 @@ private func shrink<ValueParameter: Sendable, ShrinkerType: Shrinker>(
     reporter.reportFinalCounterexample(description: description, input: currentBestFailure, error: finalErrorOnMinimalCandidate, file: file, line: line)
     
     // Record the final issue conditionally
+    // Only record Swift Testing issues when running inside a Swift Testing test context.
+    // Calling Issue.record / withKnownIssue outside a test (e.g., from XCTest or CLI) crashes.
     #if canImport(Testing)
-    if minimalCandidateUnexpectedlyPassed {
-        SwiftTestingIssue.record(errorForCurrentBest, SwiftTestingComment(rawValue: "Minimal candidate unexpectedly passed. Input: \(currentBestFailure). Seed: \(seedForRun)"), sourceLocation: SwiftTestingSourceLocation(fileID: String(describing: file), filePath: String(describing: file), line: Int(line), column: 0))
-    } else {
-        var notes = [String]()
-        if errorForCurrentBest.localizedDescription != finalErrorOnMinimalCandidate.localizedDescription && shrinksDone > 0 {
-            notes.append("Note: Error on initial shrink differed: \(errorForCurrentBest.localizedDescription)")
+    if Test.current != nil {
+        if minimalCandidateUnexpectedlyPassed {
+            SwiftTestingIssue.record(errorForCurrentBest, SwiftTestingComment(rawValue: "Minimal candidate unexpectedly passed. Input: \(currentBestFailure). Seed: \(seedForRun)"), sourceLocation: SwiftTestingSourceLocation(fileID: String(describing: file), filePath: String(describing: file), line: Int(line), column: 0))
+        } else {
+            var notes = [String]()
+            if errorForCurrentBest.localizedDescription != finalErrorOnMinimalCandidate.localizedDescription && shrinksDone > 0 {
+                notes.append("Note: Error on initial shrink differed: \(errorForCurrentBest.localizedDescription)")
+            }
+            let failureComment = "Minimal counterexample: \(currentBestFailure). Seed: \(seedForRun)." + (notes.isEmpty ? "" : "\n" + notes.joined(separator: "\n"))
+            SwiftTestingIssue.record(finalErrorOnMinimalCandidate, SwiftTestingComment(rawValue: failureComment), sourceLocation: SwiftTestingSourceLocation(fileID: String(describing: file), filePath: String(describing: file), line: Int(line), column: 0))
         }
-        let failureComment = "Minimal counterexample: \(currentBestFailure). Seed: \(seedForRun)." + (notes.isEmpty ? "" : "\n" + notes.joined(separator: "\n"))
-        SwiftTestingIssue.record(finalErrorOnMinimalCandidate, SwiftTestingComment(rawValue: failureComment), sourceLocation: SwiftTestingSourceLocation(fileID: String(describing: file), filePath: String(describing: file), line: Int(line), column: 0))
     }
     #else
     // In CLI mode, we just return the result - the error is already printed via reporter
@@ -387,6 +413,70 @@ public func forAll<A: Arbitrary, B: Arbitrary, C: Arbitrary, D: Arbitrary, E: Ar
         description, count: count, seed: seed, reporter: reporter, file: file, line: line,
         { (tuple: Tuple5<A, B, C, D, E>.Value) throws in try await property(tuple.0, tuple.1, tuple.2, tuple.3, tuple.4) },
         Tuple5<A, B, C, D, E>.self
+    )
+    return result
+}
+
+// MARK: - forAll overloads for 6–9 input types
+
+public func forAll<A: Arbitrary, B: Arbitrary, C: Arbitrary, D: Arbitrary, E: Arbitrary, F: Arbitrary>(
+    _ description: String, count: Int = 100, seed: UInt64? = nil,
+    reporter: Reporter = ConsoleReporter(), file: StaticString = #file, line: UInt = #line,
+    _ tA: A.Type = A.self, _ tB: B.Type = B.self, _ tC: C.Type = C.self,
+    _ tD: D.Type = D.self, _ tE: E.Type = E.self, _ tF: F.Type = F.self,
+    _ property: @escaping (A.Value, B.Value, C.Value, D.Value, E.Value, F.Value) async throws -> Void
+) async -> TestResult<(A.Value, B.Value, C.Value, D.Value, E.Value, F.Value)> {
+    let result: TestResult<Tuple6<A, B, C, D, E, F>.Value> = await forAll(
+        description, count: count, seed: seed, reporter: reporter, file: file, line: line,
+        { (t: Tuple6<A, B, C, D, E, F>.Value) throws in try await property(t.0, t.1, t.2, t.3, t.4, t.5) },
+        Tuple6<A, B, C, D, E, F>.self
+    )
+    return result
+}
+
+public func forAll<A: Arbitrary, B: Arbitrary, C: Arbitrary, D: Arbitrary, E: Arbitrary, F: Arbitrary, G: Arbitrary>(
+    _ description: String, count: Int = 100, seed: UInt64? = nil,
+    reporter: Reporter = ConsoleReporter(), file: StaticString = #file, line: UInt = #line,
+    _ tA: A.Type = A.self, _ tB: B.Type = B.self, _ tC: C.Type = C.self,
+    _ tD: D.Type = D.self, _ tE: E.Type = E.self, _ tF: F.Type = F.self, _ tG: G.Type = G.self,
+    _ property: @escaping (A.Value, B.Value, C.Value, D.Value, E.Value, F.Value, G.Value) async throws -> Void
+) async -> TestResult<(A.Value, B.Value, C.Value, D.Value, E.Value, F.Value, G.Value)> {
+    let result: TestResult<Tuple7<A, B, C, D, E, F, G>.Value> = await forAll(
+        description, count: count, seed: seed, reporter: reporter, file: file, line: line,
+        { (t: Tuple7<A, B, C, D, E, F, G>.Value) throws in try await property(t.0, t.1, t.2, t.3, t.4, t.5, t.6) },
+        Tuple7<A, B, C, D, E, F, G>.self
+    )
+    return result
+}
+
+public func forAll<A: Arbitrary, B: Arbitrary, C: Arbitrary, D: Arbitrary, E: Arbitrary, F: Arbitrary, G: Arbitrary, H: Arbitrary>(
+    _ description: String, count: Int = 100, seed: UInt64? = nil,
+    reporter: Reporter = ConsoleReporter(), file: StaticString = #file, line: UInt = #line,
+    _ tA: A.Type = A.self, _ tB: B.Type = B.self, _ tC: C.Type = C.self,
+    _ tD: D.Type = D.self, _ tE: E.Type = E.self, _ tF: F.Type = F.self,
+    _ tG: G.Type = G.self, _ tH: H.Type = H.self,
+    _ property: @escaping (A.Value, B.Value, C.Value, D.Value, E.Value, F.Value, G.Value, H.Value) async throws -> Void
+) async -> TestResult<(A.Value, B.Value, C.Value, D.Value, E.Value, F.Value, G.Value, H.Value)> {
+    let result: TestResult<Tuple8<A, B, C, D, E, F, G, H>.Value> = await forAll(
+        description, count: count, seed: seed, reporter: reporter, file: file, line: line,
+        { (t: Tuple8<A, B, C, D, E, F, G, H>.Value) throws in try await property(t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7) },
+        Tuple8<A, B, C, D, E, F, G, H>.self
+    )
+    return result
+}
+
+public func forAll<A: Arbitrary, B: Arbitrary, C: Arbitrary, D: Arbitrary, E: Arbitrary, F: Arbitrary, G: Arbitrary, H: Arbitrary, I: Arbitrary>(
+    _ description: String, count: Int = 100, seed: UInt64? = nil,
+    reporter: Reporter = ConsoleReporter(), file: StaticString = #file, line: UInt = #line,
+    _ tA: A.Type = A.self, _ tB: B.Type = B.self, _ tC: C.Type = C.self,
+    _ tD: D.Type = D.self, _ tE: E.Type = E.self, _ tF: F.Type = F.self,
+    _ tG: G.Type = G.self, _ tH: H.Type = H.self, _ tI: I.Type = I.self,
+    _ property: @escaping (A.Value, B.Value, C.Value, D.Value, E.Value, F.Value, G.Value, H.Value, I.Value) async throws -> Void
+) async -> TestResult<(A.Value, B.Value, C.Value, D.Value, E.Value, F.Value, G.Value, H.Value, I.Value)> {
+    let result: TestResult<Tuple9<A, B, C, D, E, F, G, H, I>.Value> = await forAll(
+        description, count: count, seed: seed, reporter: reporter, file: file, line: line,
+        { (t: Tuple9<A, B, C, D, E, F, G, H, I>.Value) throws in try await property(t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8) },
+        Tuple9<A, B, C, D, E, F, G, H, I>.self
     )
     return result
 }
