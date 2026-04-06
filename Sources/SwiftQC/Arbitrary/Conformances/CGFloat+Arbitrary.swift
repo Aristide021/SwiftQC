@@ -5,7 +5,6 @@
 //  Created by Sheldon Aristide on 5/12/25.
 //  Copyright (c) 2025 Sheldon Aristide. All rights reserved.
 //
-import Gen
 #if canImport(CoreGraphics)
 import CoreGraphics
 #elseif canImport(Foundation) // On Linux, CGFloat might come from Foundation
@@ -50,9 +49,10 @@ public struct CGFloatShrinker: Shrinker {
 extension CGFloat: Arbitrary {
     public typealias Value = CGFloat
     public static var gen: Gen<CGFloat> {
-        // swift-gen's cgFloat typically generates in 0...1 by default, or takes a range.
-        // Let's use a range similar to Float/Double for consistency.
-        Gen.cgFloat(in: -100.0...100.0)
+        // Use the BinaryFloatingPoint generic extension so this works on all platforms.
+        // On Linux, CGFloat is a typealias for Double and CoreGraphics is unavailable,
+        // so Gen.cgFloat(in:) doesn't exist — the generic Gen.float(in:) covers both.
+        Gen.float(in: CGFloat(-100.0)...CGFloat(100.0))
     }
     public static var shrinker: any Shrinker<CGFloat> { CGFloatShrinker() }
 }

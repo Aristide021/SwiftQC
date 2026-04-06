@@ -7,20 +7,19 @@ on:
     branches: [ main, develop ]
 
 jobs:
-  test:
-    name: Test Swift ${{ matrix.swift-version }} on self-hosted runner
+  test-macos:
+    name: Test Swift ${{ matrix.swift-version }} on macOS
     runs-on: self-hosted
     strategy:
       matrix:
-        # Test on self-hosted macOS with Swift 6.0 and 6.1
-        swift-version: ['6.0', '6.1']
+        swift-version: ['6.1', '6.3']
 
     steps:
     - name: Cleanup workspace
       run: |
         rm -rf .build || true
         rm -rf coverage.lcov || true
-        
+
     - name: Checkout
       uses: actions/checkout@v4
 
@@ -43,19 +42,55 @@ jobs:
     - name: Run tests
       run: swift test --enable-code-coverage
 
-    - name: Generate code coverage report (macOS only)
-      if: runner.os == 'macOS' && matrix.swift-version == '6.0'
+    - name: Generate code coverage report
+      if: matrix.swift-version == '6.3'
       run: |
         xcrun llvm-cov export -format="lcov" \
           .build/debug/SwiftQCPackageTests.xctest/Contents/MacOS/SwiftQCPackageTests \
           -instr-profile .build/debug/codecov/default.profdata > coverage.lcov 2>/dev/null || true
 
-    - name: Upload coverage to Codecov (macOS only)
-      if: runner.os == 'macOS' && matrix.swift-version == '6.0'
+    - name: Upload coverage to Codecov
+      if: matrix.swift-version == '6.3'
       uses: codecov/codecov-action@v4
       with:
         file: coverage.lcov
         fail_ci_if_error: false
+
+  test-linux:
+    name: Test Swift ${{ matrix.swift-version }} on Linux
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        swift-version: ['6.1', '6.3']
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Setup Swift
+      uses: swift-actions/setup-swift@v2
+      with:
+        swift-version: ${{ matrix.swift-version }}
+
+    - name: Check Swift version
+      run: swift --version
+
+    - name: Cache Swift build
+      uses: actions/cache@v4
+      with:
+        path: |
+          .build
+          ~/.cache/org.swift.swiftpm
+        key: linux-swift-${{ matrix.swift-version }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
+        restore-keys: |
+          linux-swift-${{ matrix.swift-version }}-
+
+    - name: Build
+      run: swift build
+
+    - name: Run tests
+      run: swift test
 
   lint:
     name: SwiftLint
@@ -66,7 +101,7 @@ jobs:
 
     - name: Check SwiftLint Installation
       run: which swiftlint || echo "SwiftLint not installed on runner"
-      
+
     - name: SwiftLint
       run: |
         if command -v swiftlint >/dev/null 2>&1; then
@@ -74,5 +109,3 @@ jobs:
         else
           echo "SwiftLint not available on self-hosted runner - skipping"
         fi
-
-
