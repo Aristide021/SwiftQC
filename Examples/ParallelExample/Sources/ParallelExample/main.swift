@@ -95,18 +95,15 @@ struct ThreadSafeCounterModel: ParallelModel {
         IOMonad(action)
     }
 
-    static func concretizeCommand(_ cmd: CounterCmd, resolver: @Sendable (Var<NoRef>) -> NoRef) -> CounterCmd {
+    static func concretizeCommand(_ cmd: CounterCmd, resolver: @Sendable (Var<NoRef>) throws -> NoRef) throws -> CounterCmd {
         cmd
     }
 
-    /// Lenient equivalence: only the response type must match, not the exact value.
-    /// This is correct for parallel testing because interleaved increments from other
-    /// threads mean the model's predicted integer value is intentionally approximate.
     static func areResponsesEquivalent(
         symbolicResponse: CounterResp,
         concreteResponse: CounterResp,
-        resolver: @Sendable (Var<NoRef>) -> NoRef
-    ) -> Bool {
+        resolver: @Sendable (Var<NoRef>) throws -> NoRef
+    ) throws -> Bool {
         switch (symbolicResponse, concreteResponse) {
         case (.ack, .ack):       return true
         case (.value, .value):   return true  // type match only — value divergence is expected under concurrency

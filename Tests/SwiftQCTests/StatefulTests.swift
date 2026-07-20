@@ -14,37 +14,31 @@ import XCTest
 // For testing, we need a way to reset the SUT's state between test runs or sequences.
 // A class is suitable for this.
 @MainActor
-class RealCounterSUT { // REMOVED @unchecked Sendable, rely on @MainActor
+class RealCounterSUT {
     private var count: Int = 0
-    // NSLock is not needed if all methods are @MainActor and calls are awaited from main actor context
 
     func increment() {
         count += 1
-        print("[SUT:\(ObjectIdentifier(self))] Incremented. Count: \(count)")
     }
 
     func getValue() -> Int {
-        print("[SUT:\(ObjectIdentifier(self))] GetValue. Returning: \(count)")
         return count
     }
 
     func reset() {
         count = 0
-        print("[SUT:\(ObjectIdentifier(self))] Reset. Count: \(count)")
     }
-    init() { print("[SUT:\(ObjectIdentifier(self))] Initialized. Count: \(count)") }
+    init() {}
 }
 
 @MainActor
-class BuggyRealCounterSUT: RealCounterSUT { // Inherits @MainActor
+class BuggyRealCounterSUT: RealCounterSUT {
     private var callCount = 0
-    
+
     override func getValue() -> Int {
-        let realValue = super.getValue() // Call to super is sync within the same actor
+        let realValue = super.getValue()
         callCount += 1
-        // Make it deterministic: fail every 3rd call when value > 2
         if realValue > 2 && callCount % 3 == 0 {
-            print("[BUGGY SUT:\(ObjectIdentifier(self))] getValue returning INCORRECT value (\(realValue + 5)) instead of \(realValue)")
             return realValue + 5
         }
         return realValue
@@ -78,22 +72,16 @@ struct CounterModel: StateModel {
 
     // Ensure labels match: runFake(_ cmd: CommandVar, inState state: State)
     static func runFake(_ cmd: CommandVar, inState state: State) -> Either<PreconditionFailure, (State, ResponseVar)> {
-        print("[MODEL] Command: \(cmd), State Before: \(state)")
         switch cmd {
         case .increment:
-            let newState = state + 1
-            print("[MODEL] State After: \(newState), Response: .ackIncrement")
-            return .right((newState, .ackIncrement))
+            return .right((state + 1, .ackIncrement))
         case .getValue:
-            print("[MODEL] State After: \(state) (unchanged), Response: .value(\(state))")
             return .right((state, .value(state)))
         }
     }
 
-    // Implement the new runReal
     static func runReal(_ cmd: CommandConcrete, sut: RealCounterSUT) -> CommandMonad<ResponseConcrete> {
         return {
-            print("[SUT RUN:\(ObjectIdentifier(sut))] Command: \(cmd)")
             switch cmd {
             case .increment:
                 await sut.increment()
@@ -106,17 +94,13 @@ struct CounterModel: StateModel {
     }
 
     // Ensure labels match: concretizeCommand(_ symbolicCmd: CommandVar, resolver: ResolverType)
-    static func concretizeCommand(_ symbolicCmd: CommandVar, resolver: @Sendable (Var<ReferenceType>) -> ReferenceType) -> CommandConcrete {
+    static func concretizeCommand(_ symbolicCmd: CommandVar, resolver: @Sendable (Var<ReferenceType>) throws -> ReferenceType) throws -> CommandConcrete {
         return symbolicCmd
     }
 
     // Ensure labels match: areResponsesEquivalent(symbolicResponse: ResponseVar, concreteResponse: ResponseConcrete, resolver: ResolverType)
-    static func areResponsesEquivalent(symbolicResponse: ResponseVar, concreteResponse: ResponseConcrete, resolver: @Sendable (Var<ReferenceType>) -> ReferenceType) -> Bool {
-        let equivalent = symbolicResponse == concreteResponse
-        if !equivalent {
-            print("Response Mismatch: Model=\(symbolicResponse), SUT=\(concreteResponse)")
-        }
-        return equivalent
+    static func areResponsesEquivalent(symbolicResponse: ResponseVar, concreteResponse: ResponseConcrete, resolver: @Sendable (Var<ReferenceType>) throws -> ReferenceType) throws -> Bool {
+        return symbolicResponse == concreteResponse
     }
     
     // Ensure monitoring matches protocol
@@ -150,12 +134,12 @@ struct BuggyCounterModel: StateModel {
         return CounterModel.runFake(cmd, inState: state)
     }
 
-    static func concretizeCommand(_ symbolicCmd: CommandVar, resolver: @Sendable (Var<NoReference>) -> NoReference) -> CommandConcrete {
-        return CounterModel.concretizeCommand(symbolicCmd, resolver: resolver)
+    static func concretizeCommand(_ symbolicCmd: CommandVar, resolver: @Sendable (Var<NoReference>) throws -> NoReference) throws -> CommandConcrete {
+        return try CounterModel.concretizeCommand(symbolicCmd, resolver: resolver)
     }
 
-    static func areResponsesEquivalent(symbolicResponse: ResponseVar, concreteResponse: ResponseConcrete, resolver: @Sendable (Var<NoReference>) -> NoReference) -> Bool {
-        return CounterModel.areResponsesEquivalent(symbolicResponse: symbolicResponse, concreteResponse: concreteResponse, resolver: resolver)
+    static func areResponsesEquivalent(symbolicResponse: ResponseVar, concreteResponse: ResponseConcrete, resolver: @Sendable (Var<NoReference>) throws -> NoReference) throws -> Bool {
+        return try CounterModel.areResponsesEquivalent(symbolicResponse: symbolicResponse, concreteResponse: concreteResponse, resolver: resolver)
     }
 
     static func monitoring<PropValue: Sendable>(from: (oldState: State, newState: State), command: CommandConcrete, response: ResponseConcrete, property: Property<PropValue>) -> Property<PropValue> {
@@ -164,7 +148,6 @@ struct BuggyCounterModel: StateModel {
 
     static func runReal(_ cmd: CommandConcrete, sut: BuggyRealCounterSUT) -> CommandMonad<ResponseConcrete> {
         return {
-            print("[BUGGY SUT RUN:\(ObjectIdentifier(sut))] Command: \(cmd)")
             switch cmd {
             case .increment:
                 await sut.increment()
@@ -196,8 +179,6 @@ class StatefulTests: XCTestCase {
 
     // --- Test with a well-behaved counter ---
     func testCounterModel_BehavesCorrectly() async {
-        print("\n--- Starting testCounterModel_BehavesCorrectly ---")
-        
         let result: TestResult<CommandSequence<CounterModel>> = await SwiftQC.stateful(
             "Counter Model Correct Behavior",
             sutFactory: { await RealCounterSUT() }, // MODIFIED: Added await back
@@ -208,7 +189,6 @@ class StatefulTests: XCTestCase {
         switch result {
         case .succeeded(let testsRun):
             XCTAssertGreaterThanOrEqual(testsRun, 0)
-            print("Counter Model Correct Behavior: PASSED \(testsRun) sequences.")
         case .falsified(let sequence, let error, _, let seed):
             var failureLog = "Counter stateful test failed. Seed: \(seed ?? 0).\nError: \(error)\nSequence:\n"
             for step in sequence.steps {
@@ -216,13 +196,10 @@ class StatefulTests: XCTestCase {
             }
             XCTFail(failureLog)
         }
-        print("--- Finished testCounterModel_BehavesCorrectly ---\n")
     }
 
     // --- Test with a deliberately buggy counter SUT ---
     func testBuggyCounterModel_DetectsDivergence() async {
-        print("\n--- Starting testBuggyCounterModel_DetectsDivergence ---")
-        
         let result: TestResult<CommandSequence<BuggyCounterModel>> = await SwiftQC.stateful(
             "Buggy Counter Model Divergence Test",
             sutFactory: { await BuggyRealCounterSUT() }, // MODIFIED: Added await back
@@ -233,18 +210,11 @@ class StatefulTests: XCTestCase {
         switch result {
         case .succeeded(_):
             XCTFail("Buggy counter model test should have failed, but it succeeded.")
-        case .falsified(let sequence, let error, _, let seed):
-            print("Buggy Counter Model Divergence Test: CORRECTLY FALSIFIED. Seed: \(seed ?? 0)")
-            XCTAssertTrue(error is TestFailureError, "Expected a TestFailureError for divergence. Got: \(type(of: error))")
-            if let testError = error as? TestFailureError {
-                XCTAssertTrue(testError.message.contains("Divergence"), "Error message should indicate divergence.")
+        case .falsified(_, let error, _, _):
+            XCTAssertTrue(error is SwiftQCError, "Expected a SwiftQCError for divergence. Got: \(type(of: error))")
+            if let qcError = error as? SwiftQCError {
+                XCTAssertTrue(qcError.isDivergence, "Error should indicate divergence. Got: \(qcError)")
             }
-            var failureLog = "Buggy Counter Falsified. Seed: \(seed ?? 0).\nError: \(error)\nSequence:\n"
-            for step in sequence.steps {
-                failureLog += "  Cmd: \(step.symbolicCommand), ModelResp: \(String(describing: step.modelResponse)), SUTResp: \(String(describing: step.actualResponse)), ModelAfter: \(step.stateAfter)\n"
-            }
-            print(failureLog)
         }
-        print("--- Finished testBuggyCounterModel_DetectsDivergence ---\n")
     }
 }

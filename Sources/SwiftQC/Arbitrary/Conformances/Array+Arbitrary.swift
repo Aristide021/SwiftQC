@@ -81,8 +81,16 @@ extension Array: Arbitrary where Element: Arbitrary {
     public typealias Value = [Element.Value]
 
     public static var gen: Gen<[Element.Value]> {
-        let countGenerator = Gen.int(in: 0...100)
-        return Element.gen.array(of: countGenerator)
+        Gen { data in
+            var results: [Element.Value] = []
+            results.reserveCapacity(8)
+            while results.count < 100 {
+                let continueDrawing = try data.drawBool()
+                if !continueDrawing { break }
+                results.append(try Element.gen._run(data))
+            }
+            return results
+        }
     }
 
     public static var shrinker: any Shrinker<[Element.Value]> {

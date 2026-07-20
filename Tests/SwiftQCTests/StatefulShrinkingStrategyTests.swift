@@ -31,8 +31,8 @@ struct ShrinkTestModel: StateModel {
     static func generateCommand(_ state: State) -> Gen<CommandVar> { .always(.cmdA) }
     static func runFake(_ cmd: CommandVar, inState state: State) -> Either<PreconditionFailure, (State, ResponseVar)> { .right((state, 0)) }
     static func runReal(_ cmd: CommandConcrete, sut: SUT) -> CommandMonad<ResponseConcrete> { { 0 } }
-    static func concretizeCommand(_ symbolicCmd: CommandVar, resolver: @Sendable (Var<NoReference>) -> NoReference) -> CommandConcrete { symbolicCmd }
-    static func areResponsesEquivalent(symbolicResponse: ResponseVar, concreteResponse: ResponseConcrete, resolver: @Sendable (Var<NoReference>) -> NoReference) -> Bool { true }
+    static func concretizeCommand(_ symbolicCmd: CommandVar, resolver: @Sendable (Var<NoReference>) throws -> NoReference) throws -> CommandConcrete { symbolicCmd }
+    static func areResponsesEquivalent(symbolicResponse: ResponseVar, concreteResponse: ResponseConcrete, resolver: @Sendable (Var<NoReference>) throws -> NoReference) throws -> Bool { true }
 
     // This IS used by generateShrinkCandidates's "shrink individual command" strategy
     static func shrinkCommand(_ cmd: CommandVar, inState state: State) -> [CommandVar] {

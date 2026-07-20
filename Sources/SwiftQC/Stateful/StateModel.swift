@@ -68,14 +68,14 @@ public protocol StateModel {
 
     static func concretizeCommand(
         _ symbolicCmd: CommandVar,
-        resolver: @Sendable (Var<ReferenceType>) -> ReferenceType
-    ) -> CommandConcrete
-    
+        resolver: @Sendable (Var<ReferenceType>) throws -> ReferenceType
+    ) throws -> CommandConcrete
+
     static func areResponsesEquivalent(
         symbolicResponse: ResponseVar,
         concreteResponse: ResponseConcrete,
-        resolver: @Sendable (Var<ReferenceType>) -> ReferenceType
-    ) -> Bool
+        resolver: @Sendable (Var<ReferenceType>) throws -> ReferenceType
+    ) throws -> Bool
 
     static func monitoring<PropValue: Sendable>( // Ensure PropValue is Sendable
         from: (oldState: State, newState: State),

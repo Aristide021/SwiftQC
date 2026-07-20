@@ -87,13 +87,15 @@ public protocol StateModel {
     /// previous steps.
     ///
     /// - Parameter symbolicCmd: The command with symbolic `Var<ReferenceType>` placeholders.
-    /// - Parameter resolver: A function `@Sendable (Var<ReferenceType>) -> ReferenceType` that can
-    ///   look up the concrete `ReferenceType` for a given symbolic `Var`.
+    /// - Parameter resolver: A throwing function `@Sendable (Var<ReferenceType>) throws -> ReferenceType`
+    ///   that looks up the concrete `ReferenceType` for a given symbolic `Var`.
+    ///   Throws if the symbolic reference has not been resolved yet.
     /// - Returns: The command with all symbolic references replaced by concrete ones.
+    /// - Throws: If the resolver fails to find a concrete reference.
     static func concretizeCommand(
         _ symbolicCmd: CommandVar,
-        resolver: @Sendable (Var<ReferenceType>) -> ReferenceType
-    ) -> CommandConcrete
+        resolver: @Sendable (Var<ReferenceType>) throws -> ReferenceType
+    ) throws -> CommandConcrete
     
     /// Compares a symbolic response (`ResponseVar` from `runFake`) with a concrete response
     /// (`ResponseConcrete` from `runReal`).
@@ -102,11 +104,12 @@ public protocol StateModel {
     /// It may need to use the `resolver` if responses also contain references.
     ///
     /// - Returns: `true` if the responses are considered equivalent, `false` otherwise.
+    /// - Throws: If the resolver fails during response comparison.
     static func areResponsesEquivalent(
         symbolicResponse: ResponseVar,
         concreteResponse: ResponseConcrete,
-        resolver: @Sendable (Var<ReferenceType>) -> ReferenceType
-    ) -> Bool
+        resolver: @Sendable (Var<ReferenceType>) throws -> ReferenceType
+    ) throws -> Bool
 
     // MARK: - Optional Static Methods (with default implementations)
 

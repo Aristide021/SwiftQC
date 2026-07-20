@@ -6,16 +6,28 @@
 //  Copyright (c) 2025 Sheldon Aristide. All rights reserved.
 //
 
-/// A type that can be randomly generated and shrunk.
+/// A type that can be randomly generated and, optionally, shrunk.
 /// Conforming types must be `Sendable` for use in concurrent testing contexts.
+///
+/// In v2, shrinking is primarily driven by the integrated choice-sequence mechanism:
+/// the runner replays modified choice sequences through the same generator, so no
+/// hand-written `Shrinker` is needed for most types. `shrinker` is preserved as a
+/// fallback for generators built with the legacy `init(run:)` initializer.
 public protocol Arbitrary: Sendable {
     associatedtype Value: Sendable
 
     /// A generator that produces random values of type `Value`.
     static var gen: Gen<Value> { get }
 
-    /// A shrinker that produces simpler versions of a failing `Value`.
+    /// A shrinker used as a fallback when a choice sequence is unavailable.
+    ///
+    /// Defaults to `NoShrinkShrinker`. Override when using the legacy generator
+    /// API and wanting shrinking for those values.
     static var shrinker: any Shrinker<Value> { get }
+}
+
+extension Arbitrary {
+    public static var shrinker: any Shrinker<Value> { NoShrinkShrinker<Value>() }
 }
 
 // MARK: - Tuple Arbitrary Conformances (2–9 elements)

@@ -6,9 +6,6 @@
 //  Copyright (c) 2025 Sheldon Aristide. All rights reserved.
 //
 
-#if canImport(Testing)
-import Testing // For Issue.record, Comment, SourceLocation
-#endif
 
 // Define a custom error type for sequence failures
 struct StatefulTestSequenceFailure<Model: StateModel>: Error, Sendable where
@@ -58,7 +55,7 @@ public func stateful<Model: StateModel, SUT_Runner>(
     // Each sequence run starts with a fresh RNG derived deterministically from the
     // effectiveSeed and the sequenceIndex. This ensures sequence generation is
     // independent and reproducible.
-    print("Stateful Test: '\(propertyName)' starting. Seed: \(effectiveSeed)")
+    reporter.logMessage("Stateful Test: '\(propertyName)' starting. Seed: \(effectiveSeed)")
 
     // --- Outer loop for generating and testing multiple command sequences ---
     for sequenceIndex in 0..<numberOfSequences {
@@ -72,18 +69,18 @@ public func stateful<Model: StateModel, SUT_Runner>(
             maxCommands: maxCommandsInSequence,
             rng: &sequenceRng,
             propertyName: propertyName,
-            sequenceIndexForLog: sequenceIndex
+            sequenceIndexForLog: sequenceIndex,
+            reporter: reporter
         )
 
         switch generationResult {
         case .success(let executedSequence):
             if !executedSequence.steps.isEmpty {
-                 print("  [\(sequenceIndex)] Sequence completed successfully with \(executedSequence.steps.count) commands.")
+                reporter.logMessage("  [\(sequenceIndex)] Sequence completed successfully with \(executedSequence.steps.count) commands.")
             } else if maxCommandsInSequence > 0 {
-                 print("  [\(sequenceIndex)] Sequence completed with no commands executed (possibly all preconditions failed).")
+                reporter.logMessage("  [\(sequenceIndex)] Sequence completed with no commands executed (possibly all preconditions failed).")
             }
-            // Model.monitoring could be called here
-            
+
         case .failure(let sequenceFailure):
             reporter.reportFailure(
                 description: propertyName,
@@ -92,11 +89,10 @@ public func stateful<Model: StateModel, SUT_Runner>(
                 file: file,
                 line: line
             )
-            print("Property '\(propertyName)' failed in sequence \(sequenceIndex) (Seed: \(effectiveSeed))")
-            print("Original Error: \(sequenceFailure.localizedDescription)")
-            print("Original Failing Sequence (length \(sequenceFailure.sequence.steps.count)):")
-
-            print("Starting shrinking of command sequence...")
+            reporter.logMessage("Property '\(propertyName)' failed in sequence \(sequenceIndex) (Seed: \(effectiveSeed))")
+            reporter.logMessage("Original Error: \(sequenceFailure.localizedDescription)")
+            reporter.logMessage("Original Failing Sequence (length \(sequenceFailure.sequence.steps.count)):")
+            reporter.logMessage("Starting shrinking of command sequence...")
 
             let shrinkResult = await shrinkStatefulSequence(
                 initialFailingSequence: sequenceFailure.sequence,
@@ -113,7 +109,7 @@ public func stateful<Model: StateModel, SUT_Runner>(
         }
     } // End of sequenceLoop
 
-    print("Stateful Test '\(propertyName)' PASSED after \(numberOfSequences) sequences (max \(maxCommandsInSequence) commands each).")
+    reporter.logMessage("Stateful Test '\(propertyName)' PASSED after \(numberOfSequences) sequences (max \(maxCommandsInSequence) commands each).")
     reporter.reportSuccess(description: propertyName, iterations: numberOfSequences)
     return .succeeded(testsRun: numberOfSequences)
 }
@@ -126,7 +122,8 @@ private func generateAndExecuteSequence<Model: StateModel, SUT_Runner>(
     maxCommands: Int,
     rng: inout Xoshiro,
     propertyName: String,
-    sequenceIndexForLog: Int
+    sequenceIndexForLog: Int,
+    reporter: Reporter = ConsoleReporter()
 ) async -> Result<CommandSequence<Model>, StatefulTestSequenceFailure<Model>> where
     Model.State: Sendable,
     Model.CommandVar: Sendable,
@@ -154,13 +151,13 @@ private func generateAndExecuteSequence<Model: StateModel, SUT_Runner>(
     
     commandLoop: for cmdIndex in 0..<maxCommands {
         if preconditionFailuresInSequence > maxPreconditionFailures {
-            print("  [\(sequenceIndexForLog):\(cmdIndex)] Sequence \(sequenceIndexForLog) aborted for '\(propertyName)': Too many precondition failures.")
+            reporter.logMessage("  [\(sequenceIndexForLog):\(cmdIndex)] Sequence \(sequenceIndexForLog) aborted for '\(propertyName)': Too many precondition failures.")
             return .success(CommandSequence<Model>(initialState: Model.initialState, steps: executedSteps, finalModelState: currentModelState))
         }
 
-        let resolver: @Sendable (Var<Model.ReferenceType>) -> Model.ReferenceType = { [referenceMap] varSymbol in
+        let resolver: @Sendable (Var<Model.ReferenceType>) throws -> Model.ReferenceType = { [referenceMap] varSymbol in
             guard let concreteRef = referenceMap[varSymbol] else {
-                fatalError("Resolver Error: No concrete reference for symbolic Var \(varSymbol.id). Map: \(referenceMap.keys.map { $0.id })")
+                throw SwiftQCError.resolverFailed(varId: varSymbol.id, availableIds: referenceMap.keys.map { $0.id })
             }
             return concreteRef
         }
@@ -173,9 +170,19 @@ private func generateAndExecuteSequence<Model: StateModel, SUT_Runner>(
         case .left:
             preconditionFailuresInSequence += 1
             continue commandLoop
-        
+
         case .right((let nextModelState, let modelResponse)):
-            let concreteCommand = Model.concretizeCommand(symbolicCommand, resolver: resolver)
+            let concreteCommand: Model.CommandConcrete
+            do {
+                concreteCommand = try Model.concretizeCommand(symbolicCommand, resolver: resolver)
+            } catch {
+                let partialSequence = CommandSequence<Model>(
+                    initialState: Model.initialState,
+                    steps: executedSteps,
+                    finalModelState: currentModelState
+                )
+                return .failure(StatefulTestSequenceFailure(sequence: partialSequence, underlyingError: error, message: "Resolver error during concretize at command \(cmdIndex) for '\(propertyName)'"))
+            }
             var actualResponseValue: Model.ResponseConcrete? = nil
             var realRunError: Error? = nil
 
@@ -214,7 +221,7 @@ private func generateAndExecuteSequence<Model: StateModel, SUT_Runner>(
                 // If ResponseConcrete is non-optional, actualResponseValue being nil here is a problem.
                 // If ResponseConcrete *is* Optional, this guard might be too strict if nil is a valid success response.
                 // For now, assuming nil actualResponseValue without an error is a critical issue.
-                let criticalError = TestFailureError(message: "Critical Runner Error: Actual SUT response is nil but no error was thrown by runReal.")
+                let criticalError = SwiftQCError.nilSUTResponse(command: "\(concreteCommand)")
                 // actualResponse in executedCommandForStep will be nil here.
                 return .failure(StatefulTestSequenceFailure(sequence: currentPartialSequence, underlyingError: criticalError, message: "Runner critical error during command \(cmdIndex) for '\(propertyName)'"))
             }
@@ -225,12 +232,14 @@ private func generateAndExecuteSequence<Model: StateModel, SUT_Runner>(
             // as executedCommandForStep already holds the correct optional value.
             // We use unwrappedActualResponse for areResponsesEquivalent and extractNewReferences.
 
-            if !Model.areResponsesEquivalent(symbolicResponse: modelResponse, concreteResponse: unwrappedActualResponse, resolver: resolver) {
-                let divergenceError = TestFailureError(message: "Model-SUT Response Divergence. Cmd: \(concreteCommand), ModelResp: \(modelResponse), SUTResp: \(unwrappedActualResponse)")
-                // The sequenceWithDivergence should use the executedCommandForStep which now correctly
-                // has the unwrappedActualResponse because we passed the check.
-                // However, executedCommandForStep was built with actualResponseValue (which is unwrappedActualResponse here).
-                // So, currentPartialSequence is already correct for this divergence.
+            let equivalent: Bool
+            do {
+                equivalent = try Model.areResponsesEquivalent(symbolicResponse: modelResponse, concreteResponse: unwrappedActualResponse, resolver: resolver)
+            } catch {
+                return .failure(StatefulTestSequenceFailure(sequence: currentPartialSequence, underlyingError: error, message: "Resolver error during response comparison at command \(cmdIndex) for '\(propertyName)'"))
+            }
+            if !equivalent {
+                let divergenceError = SwiftQCError.modelSUTDivergence(command: "\(concreteCommand)", modelResponse: "\(modelResponse)", sutResponse: "\(unwrappedActualResponse)")
                 return .failure(StatefulTestSequenceFailure(sequence: currentPartialSequence, underlyingError: divergenceError, message: "Response divergence at command \(cmdIndex) for '\(propertyName)'"))
             }
 
@@ -275,7 +284,7 @@ private func shrinkStatefulSequence<Model: StateModel, SUT_Runner>(
     var errorForCurrentBest: Error = initialError
     var shrinksDone = 0
 
-    print("Shrinking Stateful Sequence for '\(propertyName)': initial sequence length \(currentBestFailureSequence.steps.count), error: \(errorForCurrentBest.localizedDescription)")
+    reporter.logMessage("Shrinking Stateful Sequence for '\(propertyName)': initial sequence length \(currentBestFailureSequence.steps.count), error: \(errorForCurrentBest.localizedDescription)")
 
     var madeProgressInOuterLoop = true
     while madeProgressInOuterLoop {
@@ -287,11 +296,11 @@ private func shrinkStatefulSequence<Model: StateModel, SUT_Runner>(
         )
 
         if candidates.isEmpty {
-            print("  No smaller command sequence candidates to try.")
+            reporter.logMessage("  No smaller command sequence candidates to try.")
             break
         }
-        
-        print("  Trying \(candidates.count) shrink candidates for sequence of length \(currentBestFailureSequence.steps.count)...")
+
+        reporter.logMessage("  Trying \(candidates.count) shrink candidates for sequence of length \(currentBestFailureSequence.steps.count)...")
 
         candidateLoop: for candidateSymbolicCommands in candidates {
             let candidateExecutionResult: Result<CommandSequence<Model>, StatefulTestSequenceFailure<Model>> = await executeCandidateSymbolicSequence(
@@ -306,7 +315,7 @@ private func shrinkStatefulSequence<Model: StateModel, SUT_Runner>(
             case .success:
                 continue candidateLoop
             case .failure(let sequenceFailure):
-                print("  Shrinking '\(propertyName)': found smaller failing sequence (length \(sequenceFailure.sequence.steps.count)) with error: \(sequenceFailure.underlyingError.localizedDescription)")
+                reporter.logMessage("  Shrinking '\(propertyName)': found smaller failing sequence (length \(sequenceFailure.sequence.steps.count)) with error: \(sequenceFailure.underlyingError.localizedDescription)")
                 
                 currentBestFailureSequence = sequenceFailure.sequence
                 errorForCurrentBest = sequenceFailure.underlyingError
@@ -317,7 +326,7 @@ private func shrinkStatefulSequence<Model: StateModel, SUT_Runner>(
         }
     }
 
-    print("Shrinking Stateful Sequence for '\(propertyName)': finished. Minimal failing sequence length: \(currentBestFailureSequence.steps.count)")
+    reporter.logMessage("Shrinking Stateful Sequence for '\(propertyName)': finished. Minimal failing sequence length: \(currentBestFailureSequence.steps.count)")
     
     reporter.reportFinalCounterexample(
         description: propertyName,
@@ -328,11 +337,7 @@ private func shrinkStatefulSequence<Model: StateModel, SUT_Runner>(
     )
     
     let failureComment = "Minimal failing command sequence for '\(propertyName)' (length \(currentBestFailureSequence.steps.count)). Seed: \(originalSeed)."
-    #if canImport(Testing)
-    if Test.current != nil {
-        Issue.record(errorForCurrentBest, Comment(rawValue: failureComment), sourceLocation: SourceLocation(fileID: String(describing: file), filePath: String(describing: file), line: Int(line), column: 0))
-    }
-    #endif
+    FailureRecordingHook.current?(errorForCurrentBest, failureComment, file, line)
     
     return .falsified(value: currentBestFailureSequence, error: errorForCurrentBest, shrinks: shrinksDone, seed: originalSeed)
 }
@@ -414,13 +419,13 @@ private func executeCandidateSymbolicSequence<Model: StateModel, SUT_Runner>(
 
     commandLoop: for (cmdIndex, symbolicCommand) in symbolicCommands.enumerated() {
         if preconditionFailuresInSequence > maxPreconditionFailures {
-            let error = TestFailureError(message: "Shrink candidate path invalid for '\(propertyName)' due to too many precondition failures (\(preconditionFailuresInSequence)).")
-            return .failure(StatefulTestSequenceFailure(sequence: CommandSequence<Model>(initialState: Model.initialState, steps: executedSteps, finalModelState: currentModelState), underlyingError: error, message: error.message))
+            let error = SwiftQCError.internalError("Shrink candidate path invalid for '\(propertyName)' due to too many precondition failures (\(preconditionFailuresInSequence)).")
+            return .failure(StatefulTestSequenceFailure(sequence: CommandSequence<Model>(initialState: Model.initialState, steps: executedSteps, finalModelState: currentModelState), underlyingError: error, message: error.description))
         }
 
-        let resolver: @Sendable (Var<Model.ReferenceType>) -> Model.ReferenceType = { [referenceMap] varSymbol in
+        let resolver: @Sendable (Var<Model.ReferenceType>) throws -> Model.ReferenceType = { [referenceMap] varSymbol in
             guard let concreteRef = referenceMap[varSymbol] else {
-                fatalError("Resolver Error during shrink: No concrete reference for symbolic Var \(varSymbol.id). Map: \(referenceMap.keys.map { $0.id })")
+                throw SwiftQCError.resolverFailed(varId: varSymbol.id, availableIds: referenceMap.keys.map { $0.id })
             }
             return concreteRef
         }
@@ -432,9 +437,19 @@ private func executeCandidateSymbolicSequence<Model: StateModel, SUT_Runner>(
         case .left(let preconditionFailure):
             preconditionFailuresInSequence += 1
              return .failure(StatefulTestSequenceFailure(sequence: CommandSequence<Model>(initialState: Model.initialState, steps: executedSteps, finalModelState: currentModelState), underlyingError: preconditionFailure, message: "Precondition failed for command \(symbolicCommand) in shrink candidate for '\(propertyName)'."))
-        
+
         case .right((let nextModelState, let modelResponse)):
-            let concreteCommand = Model.concretizeCommand(symbolicCommand, resolver: resolver)
+            let concreteCommand: Model.CommandConcrete
+            do {
+                concreteCommand = try Model.concretizeCommand(symbolicCommand, resolver: resolver)
+            } catch {
+                let partialSequence = CommandSequence<Model>(
+                    initialState: Model.initialState,
+                    steps: executedSteps,
+                    finalModelState: currentModelState
+                )
+                return .failure(StatefulTestSequenceFailure(sequence: partialSequence, underlyingError: error, message: "Resolver error during shrink concretize at command \(cmdIndex) for '\(propertyName)'"))
+            }
             var actualResponseValue: Model.ResponseConcrete? = nil
             var realRunError: Error? = nil
 
@@ -465,13 +480,18 @@ private func executeCandidateSymbolicSequence<Model: StateModel, SUT_Runner>(
             }
 
             guard let unwrappedActualResponse = actualResponseValue else {
-                let criticalError = TestFailureError(message: "Critical Runner Error (shrink): Actual SUT response is nil but no error thrown.")
+                let criticalError = SwiftQCError.nilSUTResponse(command: "\(concreteCommand)")
                 return .failure(StatefulTestSequenceFailure(sequence: currentPartialSequence, underlyingError: criticalError, message: "Runner critical error during command \(cmdIndex) for '\(propertyName)'"))
             }
             
-            // As before, executedCommandForStep already has the correct actualResponse.
-            if !Model.areResponsesEquivalent(symbolicResponse: modelResponse, concreteResponse: unwrappedActualResponse, resolver: resolver) {
-                let divergenceError = TestFailureError(message: "Model-SUT Response Divergence. Cmd: \(concreteCommand), ModelResp: \(modelResponse), SUTResp: \(unwrappedActualResponse)")
+            let equivalent: Bool
+            do {
+                equivalent = try Model.areResponsesEquivalent(symbolicResponse: modelResponse, concreteResponse: unwrappedActualResponse, resolver: resolver)
+            } catch {
+                return .failure(StatefulTestSequenceFailure(sequence: currentPartialSequence, underlyingError: error, message: "Resolver error during shrink response comparison at command \(cmdIndex) for '\(propertyName)'"))
+            }
+            if !equivalent {
+                let divergenceError = SwiftQCError.modelSUTDivergence(command: "\(concreteCommand)", modelResponse: "\(modelResponse)", sutResponse: "\(unwrappedActualResponse)")
                 return .failure(StatefulTestSequenceFailure(sequence: currentPartialSequence, underlyingError: divergenceError, message: "Response divergence at command \(cmdIndex) for '\(propertyName)'"))
             }
 

@@ -6,59 +6,29 @@
 //  Copyright (c) 2025 Sheldon Aristide. All rights reserved.
 //
 
-// Conditional imports
-#if canImport(Testing)
-import Testing
-typealias SwiftTestingComment = Testing.Comment
-typealias SwiftTestingSourceLocation = Testing.SourceLocation
-typealias SwiftTestingIssue = Testing.Issue
-#endif
-
-
-public struct TestFailureError: Error, CustomStringConvertible, Sendable {
-    public let message: String
-    public var description: String { message }
-    public init(message: String) { self.message = message }
-}
-
-// Helper function to handle shrink failure suppression
+// Runs `operation` under whatever shrink-suppression the active test framework
+// requires, using the injected hook or a plain error-capture fallback.
 private func suppressShrinkFailures<T>(
-    _ operation: () async throws -> T
+    _ operation: @escaping () async throws -> T
 ) async -> (result: Result<T, Error>, hasSuppressedFailures: Bool) {
-    #if canImport(Testing)
-    // Use Swift Testing's suppression mechanism only when inside a Swift Testing test context.
-    // withKnownIssue will crash if called outside a test (e.g., from XCTest or CLI).
-    if Test.current != nil {
-        var capturedResult: Result<T, Error>!
-        await withKnownIssue(isIntermittent: true) {
-            do {
-                let value = try await operation()
-                capturedResult = .success(value)
-            } catch {
-                capturedResult = .failure(error)
-            }
+    if let suppressor = ShrinkSuppressionHook.current {
+        // Framework hook (e.g. SwiftQCTesting wraps with withKnownIssue).
+        // The hook returns (Result<Void,Error>, Bool) — we re-run to capture T.
+        var captured: Result<T, Error> = .failure(SwiftQCError.internalError("suppressor did not execute"))
+        let (_, suppressed) = await suppressor {
+            do { captured = .success(try await operation()) }
+            catch { captured = .failure(error) }
         }
-        let hasSuppressedFailures = capturedResult != nil && capturedResult.isFailure
-        return (capturedResult, hasSuppressedFailures)
-    } else {
-        // Outside Swift Testing: silently capture failures
-        do {
-            let value = try await operation()
-            return (.success(value), false)
-        } catch {
-            return (.failure(error), true)
-        }
+        return (captured, suppressed)
     }
-    #else
-    // CLI mode: silently capture failures without reporting
+    // Default: plain error capture — correct for CLI and XCTest contexts.
     do {
-        let value = try await operation()
-        return (.success(value), false)
+        return (.success(try await operation()), false)
     } catch {
         return (.failure(error), true)
     }
-    #endif
 }
+
 
 // Extension for Result convenience
 private extension Result {
@@ -107,128 +77,329 @@ public func forAll<Input: Arbitrary>( // Arbitrary.Value is Sendable via protoco
     if let providedSeed = seed {
         effectiveSeed = providedSeed
     } else {
-        #if canImport(Testing)
-        if let traitSeed = FixedSeedTrait.currentSeed {
+        // Check for a trait-provided seed (injected via SeedOverrideHook by SwiftQCTesting).
+        if let traitSeed = SeedOverrideHook.current {
             effectiveSeed = traitSeed
         } else {
             var localSystemRng = SystemRandomNumberGenerator()
             effectiveSeed = localSystemRng.next()
         }
-        #else
-        var localSystemRng = SystemRandomNumberGenerator()
-        effectiveSeed = localSystemRng.next()
-        #endif
     }
     var xoshiroRng = Xoshiro(seed: effectiveSeed)
+    var collectedLabels: [Set<String>] = []
+    let corpus = Corpus()
+    let coverageEnabled = CoverageMap.isInstrumented
+    let snapshotInterval = max(1, count / 10)
+
+    RunObserver.emit(.started(description: description, planned: count, seed: effectiveSeed))
 
     for testIndex in 0..<count {
         if Task.isCancelled {
             reporter.reportSuccess(description: description, iterations: testIndex)
             return .succeeded(testsRun: testIndex)
         }
-        let currentInput: Input.Value = Input.gen.run(using: &xoshiroRng)
+
+        // Input source: corpus replay (~20% when corpus is non-empty) or fresh random generation.
+        let currentInput: Input.Value
+        let capturedNodes: [ChoiceNode]
+        let capturedDraws: [(start: Int, end: Int)]
+
+        if coverageEnabled, !corpus.isEmpty, testIndex > 0,
+           Int.random(in: 0..<5) == 0,
+           let corpusEntry = corpus.randomEntry() {
+            // Corpus-guided replay: re-run a previously interesting choice sequence.
+            let replayData = ConjectureData.replaying(corpusEntry)
+            if let replayedInput = try? Input.gen._run(replayData) {
+                currentInput = replayedInput
+                capturedNodes = replayData.nodes
+                capturedDraws = replayData.draws
+            } else {
+                let data = ConjectureData.recording(rng: AnyRandomNumberGenerator(xoshiroRng))
+                do {
+                    currentInput = try Input.gen._run(data)
+                } catch {
+                    let genError = SwiftQCError.generatorFailed(typeName: "\(Input.self)", detail: "\(error)")
+                    reporter.reportFailure(description: description, input: "(generator error)", error: genError, file: file, line: line)
+                    FailureRecordingHook.current?(genError, genError.description, file, line)
+                    return .succeeded(testsRun: testIndex)
+                }
+                if let arng = data.extractRNG(), let typed = arng._rng as? Xoshiro { xoshiroRng = typed }
+                capturedNodes = data.nodes
+                capturedDraws = data.draws
+            }
+        } else {
+            let data = ConjectureData.recording(rng: AnyRandomNumberGenerator(xoshiroRng))
+            do {
+                currentInput = try Input.gen._run(data)
+            } catch {
+                let genError = SwiftQCError.generatorFailed(typeName: "\(Input.self)", detail: "\(error)")
+                reporter.reportFailure(description: description, input: "(generator error)", error: genError, file: file, line: line)
+                FailureRecordingHook.current?(genError, genError.description, file, line)
+                return .succeeded(testsRun: testIndex)
+            }
+            // Propagate RNG state so successive calls advance the sequence.
+            if let arng = data.extractRNG(), let typed = arng._rng as? Xoshiro { xoshiroRng = typed }
+            capturedNodes = data.nodes
+            capturedDraws = data.draws
+        }
+
+        // Snapshot edge count before running the property.
+        let coverageSnap = CoverageMap.snapshot()
+
+        // Inject a fresh label collector so collect()/classify() calls inside
+        // the property are captured for this test case.
+        let labelCollector = LabelCollector()
         do {
-            try await property(currentInput)
+            try await LabelContext.$collector.withValue(labelCollector) {
+                try await property(currentInput)
+            }
+            // Coverage guidance: save inputs that discover new edges.
+            let newEdges = CoverageMap.newEdgeCount(since: coverageSnap)
+            if coverageEnabled, newEdges > 0, !capturedNodes.isEmpty {
+                corpus.add(capturedNodes)
+                RunObserver.emit(.coverageGrew(iteration: testIndex, newEdges: newEdges))
+                RunObserver.emit(.corpusEntrySaved(iteration: testIndex, corpusSize: corpus.count))
+            }
+            collectedLabels.append(labelCollector.labels)
+
+            RunObserver.emit(.iteration(
+                index: testIndex,
+                edgesCovered: CoverageMap.totalEdges,
+                corpusSize: corpus.count
+            ))
+            // Periodic distribution snapshot for live TUI display.
+            if (testIndex + 1) % snapshotInterval == 0 {
+                let snap = LabelDistribution.compute(from: collectedLabels, totalTestsRun: testIndex + 1)
+                RunObserver.emit(.distributionSnapshot(iteration: testIndex, distribution: snap))
+            }
         } catch let error {
             reporter.reportFailure(description: description, input: currentInput, error: error, file: file, line: line)
-            print("Property '\(description)' failed on attempt \(testIndex + 1) with input: \(currentInput) (Seed: \(effectiveSeed))")
-            print("Error: \(error)")
-            print("Starting shrinking...")
+            RunObserver.emit(.shrinkStarted(inputDescription: String(describing: currentInput)))
+            reporter.logMessage("Property '\(description)' failed on attempt \(testIndex + 1) with input: \(currentInput) (Seed: \(effectiveSeed))")
+            reporter.logMessage("Error: \(error)")
+            reporter.logMessage("Starting shrinking...")
 
-            let shrinkResult = await shrink(
-                initialValue: currentInput,
-                initialError: error,
-                shrinker: Input.shrinker,
-                property: property,
-                description: description,
-                seedForRun: effectiveSeed,
-                reporter: reporter,
-                file: file,
-                line: line
-            )
+            let shrinkResult: TestResult<Input.Value>
+            if capturedNodes.isEmpty {
+                // Legacy generator (no recorded choices): fall back to shrinker-based shrinking.
+                shrinkResult = await legacyShrink(
+                    initialValue: currentInput,
+                    initialError: error,
+                    shrinker: Input.shrinker,
+                    property: property,
+                    description: description,
+                    seedForRun: effectiveSeed,
+                    reporter: reporter,
+                    file: file,
+                    line: line
+                )
+            } else {
+                // Integrated shrinking: replay modified choice sequences through the generator.
+                shrinkResult = await integratedShrink(
+                    initialNodes: capturedNodes,
+                    initialDraws: capturedDraws,
+                    initialValue: currentInput,
+                    initialError: error,
+                    gen: Input.gen,
+                    property: property,
+                    description: description,
+                    seedForRun: effectiveSeed,
+                    reporter: reporter,
+                    file: file,
+                    line: line
+                )
+            }
             return shrinkResult
         }
     }
+    let distribution = LabelDistribution.compute(from: collectedLabels, totalTestsRun: count)
+    reporter.reportDistribution(description: description, distribution: distribution)
+    if coverageEnabled {
+        reporter.reportCoverage(
+            description: description,
+            edgesCovered: CoverageMap.totalEdges,
+            totalEdges: CoverageMap.totalGuards,
+            corpusSize: corpus.count
+        )
+    }
+    RunObserver.emit(.succeeded(
+        iterations: count,
+        distribution: distribution,
+        edgesCovered: CoverageMap.totalEdges,
+        totalGuards: CoverageMap.totalGuards,
+        corpusSize: corpus.count
+    ))
     reporter.reportSuccess(description: description, iterations: count)
     return .succeeded(testsRun: count)
 }
 
-private func shrink<ValueParameter: Sendable, ShrinkerType: Shrinker>(
-    initialValue: ValueParameter,
+// MARK: - Integrated shrinking (choice-sequence replay)
+
+/// Shrinks a failing test case using Hypothesis-style choice-sequence replay.
+///
+/// The shrinker modifies the recorded `[ChoiceNode]` sequence and replays it through
+/// the same generator. Dependencies (e.g. "draw N, then draw N elements") resolve
+/// correctly because the generator re-executes with the modified prefix.
+private func integratedShrink<V: Sendable>(
+    initialNodes: [ChoiceNode],
+    initialDraws: [(start: Int, end: Int)],
+    initialValue: V,
     initialError: Error,
-    shrinker: ShrinkerType,
-    property: @escaping (ValueParameter) async throws -> Void,
+    gen: Gen<V>,
+    property: @escaping (V) async throws -> Void,
     description: String,
     seedForRun: UInt64,
     reporter: Reporter,
     file: StaticString,
     line: UInt
-) async -> TestResult<ValueParameter> where ShrinkerType.Value == ValueParameter {
-    var currentBestFailure = initialValue
-    var errorForCurrentBest: Error = initialError
+) async -> TestResult<V> {
+    var shrinker = IntegratedShrinker<V>(
+        replay: { nodes in
+            let data = ConjectureData.replaying(nodes)
+            guard let value = try? gen._run(data) else { return nil }
+            return .init(value: value, draws: data.draws)
+        },
+        stillFails: { value in
+            let (result, _) = await suppressShrinkFailures { try await property(value) }
+            if case .failure = result { return true }
+            return false
+        }
+    )
+
+    // Emit shrink progress events so the TUI shrink explorer and CI output stay informed.
+    let initialDescription = String(describing: initialValue)
+    shrinker.onImproved = { newValue, step in
+        RunObserver.emit(.shrinkImproved(
+            from: initialDescription,
+            to: String(describing: newValue),
+            step: step
+        ))
+    }
+
+    let (minimalNodes, shrinksDone) = await shrinker.run(from: initialNodes, initialDraws: initialDraws)
+
+    // Recover the minimal value from the minimal choice sequence.
+    let minimalData = ConjectureData.replaying(minimalNodes)
+    let minimalValue: V
+    do {
+        minimalValue = try gen._run(minimalData)
+    } catch {
+        minimalValue = initialValue
+    }
+
+    return await finalizeShrink(
+        minimalValue: minimalValue,
+        bestError: initialError,
+        property: property,
+        description: description,
+        seedForRun: seedForRun,
+        shrinksDone: shrinksDone,
+        reporter: reporter,
+        file: file,
+        line: line
+    )
+}
+
+// MARK: - Legacy shrinking (shrinker-based fallback)
+
+private func legacyShrink<V: Sendable>(
+    initialValue: V,
+    initialError: Error,
+    shrinker: any Shrinker<V>,
+    property: @escaping (V) async throws -> Void,
+    description: String,
+    seedForRun: UInt64,
+    reporter: Reporter,
+    file: StaticString,
+    line: UInt
+) async -> TestResult<V> {
+    var best = initialValue
+    var bestError: Error = initialError
     var shrinksDone = 0
 
-    print("Shrinking '\(description)': initial failing value \(currentBestFailure) with error: \(errorForCurrentBest.localizedDescription)")
-    var madeProgressInOuterLoop = true
-    while madeProgressInOuterLoop {
+    reporter.logMessage("Shrinking '\(description)': initial failing value \(best)")
+    var madeProgress = true
+    while madeProgress {
         guard !Task.isCancelled else { break }
-        madeProgressInOuterLoop = false
-        let candidates = shrinker.shrink(currentBestFailure)
+        madeProgress = false
+        let candidates = shrinker.shrink(best)
         if candidates.isEmpty { break }
         for candidate in candidates {
-            reporter.reportShrinkProgress(from: currentBestFailure, to: candidate)
-            
-            // Use our helper function to suppress intermediate failures
-            let (result, _) = await suppressShrinkFailures {
-                try await property(candidate)
-            }
-            
-            if case .failure(let error) = result {
-                errorForCurrentBest = error
-                print("  Shrinking '\(description)': found smaller failing candidate \(candidate) with error: \(errorForCurrentBest.localizedDescription)")
-                currentBestFailure = candidate
+            reporter.reportShrinkProgress(from: best, to: candidate)
+            let (result, _) = await suppressShrinkFailures { try await property(candidate) }
+            if case .failure(let err) = result {
+                let prev = best
+                bestError = err
+                best = candidate
                 shrinksDone += 1
-                madeProgressInOuterLoop = true
+                madeProgress = true
+                RunObserver.emit(.shrinkImproved(
+                    from: String(describing: prev),
+                    to: String(describing: best),
+                    step: shrinksDone
+                ))
                 break
             }
         }
     }
-    
-    print("Shrinking '\(description)': finished. Minimal failing input: \(currentBestFailure)")
-    let finalErrorOnMinimalCandidate: Error
-    var minimalCandidateUnexpectedlyPassed = false
-    
-     do {
-        try await property(currentBestFailure)
-        finalErrorOnMinimalCandidate = errorForCurrentBest
-        minimalCandidateUnexpectedlyPassed = true
-     } catch let finalError {
-         finalErrorOnMinimalCandidate = finalError
-     }
-    
-    reporter.reportFinalCounterexample(description: description, input: currentBestFailure, error: finalErrorOnMinimalCandidate, file: file, line: line)
-    
-    // Record the final issue conditionally
-    // Only record Swift Testing issues when running inside a Swift Testing test context.
-    // Calling Issue.record / withKnownIssue outside a test (e.g., from XCTest or CLI) crashes.
-    #if canImport(Testing)
-    if Test.current != nil {
-        if minimalCandidateUnexpectedlyPassed {
-            SwiftTestingIssue.record(errorForCurrentBest, SwiftTestingComment(rawValue: "Minimal candidate unexpectedly passed. Input: \(currentBestFailure). Seed: \(seedForRun)"), sourceLocation: SwiftTestingSourceLocation(fileID: String(describing: file), filePath: String(describing: file), line: Int(line), column: 0))
-        } else {
-            var notes = [String]()
-            if errorForCurrentBest.localizedDescription != finalErrorOnMinimalCandidate.localizedDescription && shrinksDone > 0 {
-                notes.append("Note: Error on initial shrink differed: \(errorForCurrentBest.localizedDescription)")
-            }
-            let failureComment = "Minimal counterexample: \(currentBestFailure). Seed: \(seedForRun)." + (notes.isEmpty ? "" : "\n" + notes.joined(separator: "\n"))
-            SwiftTestingIssue.record(finalErrorOnMinimalCandidate, SwiftTestingComment(rawValue: failureComment), sourceLocation: SwiftTestingSourceLocation(fileID: String(describing: file), filePath: String(describing: file), line: Int(line), column: 0))
-        }
+
+    return await finalizeShrink(
+        minimalValue: best,
+        bestError: bestError,
+        property: property,
+        description: description,
+        seedForRun: seedForRun,
+        shrinksDone: shrinksDone,
+        reporter: reporter,
+        file: file,
+        line: line
+    )
+}
+
+// MARK: - Shared finalization
+
+private func finalizeShrink<V: Sendable>(
+    minimalValue: V,
+    bestError: Error,
+    property: @escaping (V) async throws -> Void,
+    description: String,
+    seedForRun: UInt64,
+    shrinksDone: Int,
+    reporter: Reporter,
+    file: StaticString,
+    line: UInt
+) async -> TestResult<V> {
+    reporter.logMessage("Shrinking '\(description)': finished. Minimal failing input: \(minimalValue)")
+
+    let finalError: Error
+    var unexpectedlyPassed = false
+    do {
+        try await property(minimalValue)
+        finalError = bestError
+        unexpectedlyPassed = true
+    } catch let err {
+        finalError = err
     }
-    #else
-    // In CLI mode, we just return the result - the error is already printed via reporter
-    #endif
-    
-    return .falsified(value: currentBestFailure, error: finalErrorOnMinimalCandidate, shrinks: shrinksDone, seed: seedForRun)
+
+    reporter.reportFinalCounterexample(description: description, input: minimalValue, error: finalError, file: file, line: line)
+    RunObserver.emit(.falsified(
+        inputDescription: String(describing: minimalValue),
+        errorDescription: String(describing: finalError),
+        shrinks: shrinksDone,
+        seed: seedForRun
+    ))
+
+    // Delegate framework-specific failure recording to the injected hook.
+    // SwiftQCTesting sets this to Issue.record; SwiftQCXCTest sets it to XCTFail.
+    // When nil (CLI, ConsoleReporter), the reporter above is the only output.
+    if let record = FailureRecordingHook.current {
+        let message = unexpectedlyPassed
+            ? "Minimal candidate unexpectedly passed. Input: \(minimalValue). Seed: \(seedForRun)"
+            : "Minimal counterexample: \(minimalValue). Seed: \(seedForRun)."
+        record(unexpectedlyPassed ? bestError : finalError, message, file, line)
+    }
+
+    return .falsified(value: minimalValue, error: finalError, shrinks: shrinksDone, seed: seedForRun)
 }
 
 /// Runs a property-based test with type inference from the closure parameter.
@@ -374,7 +545,7 @@ public func forAll<A: Arbitrary, B: Arbitrary, C: Arbitrary, D: Arbitrary>(
 ) async -> TestResult<(A.Value, B.Value, C.Value, D.Value)> {
     let result: TestResult<Tuple4<A, B, C, D>.Value> = await forAll(
         description, count: count, seed: seed, reporter: reporter, file: file, line: line,
-        { (tuple: Tuple4<A, B, C, D>.Value) throws in try await property(tuple.0, tuple.1, tuple.2, tuple.3) },
+        { (tuple: Tuple4<A, B, C, D>.Value) async throws in try await property(tuple.0, tuple.1, tuple.2, tuple.3) },
         Tuple4<A, B, C, D>.self
     )
     return result
@@ -411,7 +582,7 @@ public func forAll<A: Arbitrary, B: Arbitrary, C: Arbitrary, D: Arbitrary, E: Ar
 ) async -> TestResult<(A.Value, B.Value, C.Value, D.Value, E.Value)> {
     let result: TestResult<Tuple5<A, B, C, D, E>.Value> = await forAll(
         description, count: count, seed: seed, reporter: reporter, file: file, line: line,
-        { (tuple: Tuple5<A, B, C, D, E>.Value) throws in try await property(tuple.0, tuple.1, tuple.2, tuple.3, tuple.4) },
+        { (tuple: Tuple5<A, B, C, D, E>.Value) async throws in try await property(tuple.0, tuple.1, tuple.2, tuple.3, tuple.4) },
         Tuple5<A, B, C, D, E>.self
     )
     return result
@@ -428,7 +599,7 @@ public func forAll<A: Arbitrary, B: Arbitrary, C: Arbitrary, D: Arbitrary, E: Ar
 ) async -> TestResult<(A.Value, B.Value, C.Value, D.Value, E.Value, F.Value)> {
     let result: TestResult<Tuple6<A, B, C, D, E, F>.Value> = await forAll(
         description, count: count, seed: seed, reporter: reporter, file: file, line: line,
-        { (t: Tuple6<A, B, C, D, E, F>.Value) throws in try await property(t.0, t.1, t.2, t.3, t.4, t.5) },
+        { (t: Tuple6<A, B, C, D, E, F>.Value) async throws in try await property(t.0, t.1, t.2, t.3, t.4, t.5) },
         Tuple6<A, B, C, D, E, F>.self
     )
     return result
@@ -443,7 +614,7 @@ public func forAll<A: Arbitrary, B: Arbitrary, C: Arbitrary, D: Arbitrary, E: Ar
 ) async -> TestResult<(A.Value, B.Value, C.Value, D.Value, E.Value, F.Value, G.Value)> {
     let result: TestResult<Tuple7<A, B, C, D, E, F, G>.Value> = await forAll(
         description, count: count, seed: seed, reporter: reporter, file: file, line: line,
-        { (t: Tuple7<A, B, C, D, E, F, G>.Value) throws in try await property(t.0, t.1, t.2, t.3, t.4, t.5, t.6) },
+        { (t: Tuple7<A, B, C, D, E, F, G>.Value) async throws in try await property(t.0, t.1, t.2, t.3, t.4, t.5, t.6) },
         Tuple7<A, B, C, D, E, F, G>.self
     )
     return result
@@ -459,7 +630,7 @@ public func forAll<A: Arbitrary, B: Arbitrary, C: Arbitrary, D: Arbitrary, E: Ar
 ) async -> TestResult<(A.Value, B.Value, C.Value, D.Value, E.Value, F.Value, G.Value, H.Value)> {
     let result: TestResult<Tuple8<A, B, C, D, E, F, G, H>.Value> = await forAll(
         description, count: count, seed: seed, reporter: reporter, file: file, line: line,
-        { (t: Tuple8<A, B, C, D, E, F, G, H>.Value) throws in try await property(t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7) },
+        { (t: Tuple8<A, B, C, D, E, F, G, H>.Value) async throws in try await property(t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7) },
         Tuple8<A, B, C, D, E, F, G, H>.self
     )
     return result
@@ -475,7 +646,7 @@ public func forAll<A: Arbitrary, B: Arbitrary, C: Arbitrary, D: Arbitrary, E: Ar
 ) async -> TestResult<(A.Value, B.Value, C.Value, D.Value, E.Value, F.Value, G.Value, H.Value, I.Value)> {
     let result: TestResult<Tuple9<A, B, C, D, E, F, G, H, I>.Value> = await forAll(
         description, count: count, seed: seed, reporter: reporter, file: file, line: line,
-        { (t: Tuple9<A, B, C, D, E, F, G, H, I>.Value) throws in try await property(t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8) },
+        { (t: Tuple9<A, B, C, D, E, F, G, H, I>.Value) async throws in try await property(t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8) },
         Tuple9<A, B, C, D, E, F, G, H, I>.self
     )
     return result

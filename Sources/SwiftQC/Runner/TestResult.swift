@@ -23,5 +23,5 @@ public enum TestResult<Value: Sendable>: Sendable { // Add Sendable and Value: S
     // Note: The 'Error' type in .falsified is not inherently Sendable.
     // If TestResult instances containing non-Sendable errors are passed across actor boundaries,
     // runtime warnings or issues might occur. Standard library errors are generally Sendable.
-    // Custom errors should be made Sendable (like TestFailureError).
+    // Custom errors should be made Sendable (like SwiftQCError and TestFailureError).
 } 

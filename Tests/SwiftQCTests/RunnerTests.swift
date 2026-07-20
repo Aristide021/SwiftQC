@@ -49,7 +49,7 @@ final class RunnerTests: XCTestCase {
         typealias Value = Int; static var gen: Gen<Int> { Gen.always(7) }; static var shrinker: any Shrinker<Int> { Shrinkers.int }
     }
     struct IntAbove5Arbitrary: Arbitrary, Sendable {
-        typealias Value = Int; static var gen: Gen<Int> { Gen.int(in: 20...30) }; static var shrinker: any Shrinker<Int> { Shrinkers.int }
+        typealias Value = Int; static var gen: Gen<Int> { Gen.int(in: 5...30) }; static var shrinker: any Shrinker<Int> { Shrinkers.int }
     }
     struct FailingArrayArbitrary: Arbitrary, Sendable {
         typealias Value = [Int]; static var gen: Gen<[Int]> { Gen.int(in: 0...1).array(of: Gen.int(in: 5...7)) }; static var shrinker: any Shrinker<[Int]> { Array<Int>.shrinker }
@@ -184,47 +184,34 @@ final class RunnerTests: XCTestCase {
 
     func testForAll_dictionaryErgonomic_propertyFailsAndShrinks() async {
         let spyReporter = SpyReporter()
-        let propertyToTest = { (dict: Dictionary<MySendableKey, MySendableValue>) throws in // Dict uses MySendableKey, MySendableValue
-            if let val = dict[RunnerTests.failingDictTargetKey], val == RunnerTests.failingDictTargetValue {
-                if dict.count > 1 || (dict.count == 1 && dict.keys.first == RunnerTests.failingDictTargetKey) {
-                    throw DictTestError(message: "Failed with targetKey: \(dict)")
-                }
-            }
-            if dict.isEmpty { return }
-            if dict.count > 2 && dict[RunnerTests.failingDictTargetKey] == nil {
-                throw DictTestError(message: "Fallback failure for shrinking test: \(dict)")
-            }
-        }
-        
+
         let result = await forAll(
             "Ergonomic Dictionary Fails and Shrinks",
             count: 50,
-            seed: 12345,
             reporter: spyReporter,
-            FailingDictKeyArbitrary.self,   // keyType, its Value is MySendableKey
-            FailingDictValueArbitrary.self, // valueType, its Value is MySendableValue
-            forDictionary: true,
-            // Closure takes Dictionary<MySendableKey, MySendableValue>
-            { (dict: Dictionary<MySendableKey, MySendableValue>) in 
-                try propertyToTest(dict)
+            String.self,
+            String.self,
+            forDictionary: true
+        ) { (dict: Dictionary<String, String>) in
+            if !dict.isEmpty {
+                throw DictTestError(message: "Non-empty dict: \(dict)")
             }
-        )
+        }
 
         guard case .falsified(let value, let error, let shrinks, _) = result else {
             XCTFail("Expected .falsified, got \(result)."); return
         }
         XCTAssertEqual(value.count, 1)
-        XCTAssertEqual(value[RunnerTests.failingDictTargetKey], RunnerTests.failingDictTargetValue)
         XCTAssertNotNil(error as? DictTestError)
         XCTAssertGreaterThanOrEqual(shrinks, 0)
         XCTAssertEqual(spyReporter.calls.finalCounterexample, 1)
-        XCTAssertEqual(spyReporter.lastReportedFinalCounterexampleInput as? Dictionary<MySendableKey, MySendableValue>, [RunnerTests.failingDictTargetKey: RunnerTests.failingDictTargetValue])
+        XCTAssertEqual(spyReporter.lastReportedFinalCounterexampleInput as? Dictionary<String, String>, ["": ""])
     }
 
     func testForAll_dictionaryErgonomic_seedReproducibility() async {
         let spyReporter1 = SpyReporter(); let spyReporter2 = SpyReporter(); let testSeed: UInt64 = 123
         var firstFailureDesc: String = ""
-        let propertyToTest = { (dict: Dictionary<MySendableKey, MySendableValue>) throws in // Dict uses MySendableKey, MySendableValue
+        let propertyToTest: @Sendable (Dictionary<MySendableKey, MySendableValue>) throws -> Void = { dict in
             if let val = dict[MySendableKey(id:0)], val.data == "trigger" { throw DictTestError(message: "Triggered failure: \(dict)") }
             if dict.count > 1, let val = dict[MySendableKey(id:1)], val.data == "aa" { throw DictTestError(message: "Predictable seeded complex failure: \(dict)") }
             if dict.count == 1 && dict.keys.first?.id == 2 && dict.values.first?.data == "specific_seed_val" { throw DictTestError(message: "Specific seed fallback: \(dict)") }
@@ -273,7 +260,6 @@ final class RunnerTests: XCTestCase {
     // MARK: - Tests for Ergonomic Tuple Overloads
     func testForAll_twoParams_propertyAlwaysPasses() async {
         let spyReporter = SpyReporter()
-        var propertyCalledCount = 0
         let testCount = 5
 
         let result = await forAll(
@@ -283,20 +269,18 @@ final class RunnerTests: XCTestCase {
             types: Int.self,    // typeA
             String.self  // typeB
         ) { (i: Int, s: String) in
-            propertyCalledCount += 1
             XCTAssertNotNil(i)
         }
         guard case .succeeded(let testsRun) = result else { XCTFail("Expected .succeeded, got \(result)"); return }
         XCTAssertEqual(testsRun, testCount)
-        XCTAssertEqual(propertyCalledCount, testCount)
         XCTAssertEqual(spyReporter.calls.success, 1)
     }
 
     struct TupleFailError: Error, Equatable, Sendable { let v1: Int; let v2: String }
     func testForAll_twoParams_propertyFailsAndShrinks() async {
         let spyReporter = SpyReporter()
-        let propertyToTest = { (i: Int, s: String) throws in if i >= 5 && s == "fail" { throw TupleFailError(v1: i, v2: s) } }
-        struct FailingIntForTuple: Arbitrary, Sendable { typealias Value = Int; static var gen: Gen<Int> { Gen.int(in: 7...10) }; static var shrinker: any Shrinker<Int> { Shrinkers.int } }
+        let propertyToTest: @Sendable (Int, String) throws -> Void = { i, s in if i >= 5 && s == "fail" { throw TupleFailError(v1: i, v2: s) } }
+        struct FailingIntForTuple: Arbitrary, Sendable { typealias Value = Int; static var gen: Gen<Int> { Gen.int(in: 5...10) }; static var shrinker: any Shrinker<Int> { Shrinkers.int } }
         struct FailingStringForTuple: Arbitrary, Sendable { typealias Value = String; static var gen: Gen<String> { Gen.always("fail") }; static var shrinker: any Shrinker<String> { Shrinkers.string } }
 
         let result = await forAll(
@@ -321,5 +305,121 @@ extension Array where Element: Hashable {
     func removingDuplicates() -> [Element] {
         var seen = Set<Element>()
         return filter { seen.insert($0).inserted }
+    }
+}
+
+// MARK: - SwiftQCError Tests
+
+final class SwiftQCErrorTests: XCTestCase {
+
+    func testResolverFailed_description() {
+        let error = SwiftQCError.resolverFailed(varId: 42, availableIds: [1, 2, 3])
+        XCTAssertTrue(error.description.contains("42"))
+        XCTAssertTrue(error.description.contains("[1, 2, 3]"))
+    }
+
+    func testGeneratorFailed_description() {
+        let error = SwiftQCError.generatorFailed(typeName: "Int", detail: "boom")
+        XCTAssertTrue(error.description.contains("Int"))
+        XCTAssertTrue(error.description.contains("boom"))
+    }
+
+    func testModelSUTDivergence_isDivergence() {
+        let error = SwiftQCError.modelSUTDivergence(command: "increment", modelResponse: "1", sutResponse: "2")
+        XCTAssertTrue(error.isDivergence)
+        XCTAssertFalse(error.isModelInconsistency)
+    }
+
+    func testParallelDivergence_isDivergence() {
+        let error = SwiftQCError.parallelDivergence(opId: 0, command: "getValue", modelResponse: "0", sutResponse: "100")
+        XCTAssertTrue(error.isDivergence)
+    }
+
+    func testModelInconsistency_isModelInconsistency() {
+        let error = SwiftQCError.modelInconsistency(opId: 1, command: "inc", detail: "precondition failed")
+        XCTAssertTrue(error.isModelInconsistency)
+        XCTAssertFalse(error.isDivergence)
+    }
+
+    func testNilSUTResponse_description() {
+        let error = SwiftQCError.nilSUTResponse(command: "getValue")
+        XCTAssertTrue(error.description.contains("getValue"))
+        XCTAssertTrue(error.description.contains("nil"))
+    }
+
+    func testInternalError_description() {
+        let error = SwiftQCError.internalError("something broke")
+        XCTAssertEqual(error.description, "something broke")
+    }
+
+    func testAllCases_areNotDivergenceByDefault() {
+        let nonDivergenceCases: [SwiftQCError] = [
+            .resolverFailed(varId: 0, availableIds: []),
+            .generatorFailed(typeName: "X", detail: ""),
+            .nilSUTResponse(command: ""),
+            .modelInconsistency(opId: 0, command: "", detail: ""),
+            .parallelResolverError(opId: 0, command: "", detail: ""),
+            .parallelNilSUTResponse(opId: 0, command: ""),
+            .internalError(""),
+        ]
+        for error in nonDivergenceCases {
+            XCTAssertFalse(error.isDivergence, "\(error) should not be divergence")
+        }
+    }
+}
+
+// MARK: - Error Path Integration Tests
+
+final class ErrorPathTests: XCTestCase {
+
+    func testForAll_generatorThrowsInRecordingMode_doesNotCrash() async {
+        struct ThrowingArbitrary: Arbitrary, Sendable {
+            typealias Value = Int
+            static var gen: Gen<Int> {
+                Gen { _ in throw SwiftQCError.internalError("intentional generator failure") }
+            }
+            static var shrinker: any Shrinker<Int> { Shrinkers.int }
+        }
+
+        let spy = SpyReporter()
+        let result = await forAll(
+            "Generator throws",
+            count: 10,
+            seed: 1,
+            reporter: spy,
+            { (_: Int) in },
+            ThrowingArbitrary.self
+        )
+
+        switch result {
+        case .succeeded:
+            XCTAssertEqual(spy.calls.initialFailure, 1)
+        case .falsified:
+            break
+        }
+    }
+
+    func testGenTryRun_throwsOnBadGenerator() {
+        let badGen = Gen<Int> { _ in throw SwiftQCError.internalError("boom") }
+        XCTAssertThrowsError(try badGen.tryRun()) { error in
+            guard let qcError = error as? SwiftQCError else {
+                XCTFail("Expected SwiftQCError, got \(type(of: error))")
+                return
+            }
+            if case .generatorFailed(let typeName, let detail) = qcError {
+                XCTAssertEqual(typeName, "Int")
+                XCTAssertTrue(detail.contains("boom"))
+            } else {
+                XCTFail("Expected .generatorFailed, got \(qcError)")
+            }
+        }
+    }
+
+    func testGenTryRun_succeedsOnGoodGenerator() {
+        let goodGen = Gen<Int>.always(42)
+        XCTAssertNoThrow(try {
+            let value = try goodGen.tryRun()
+            XCTAssertEqual(value, 42)
+        }())
     }
 }

@@ -35,9 +35,10 @@ extension Gen {
     @inlinable
     public static func oneOf(_ gens: [Gen]) -> Gen {
         precondition(!gens.isEmpty, "Gen.oneOf requires at least one generator")
-        return Gen { rng in
-            let idx = Int.random(in: 0..<gens.count, using: &rng)
-            return gens[idx]._run(&rng)
+        let uMax = UInt64(gens.count - 1)
+        return Gen { data in
+            let idx = Int(try data.drawUInt64(max: uMax))
+            return try gens[idx]._run(data)
         }
     }
 

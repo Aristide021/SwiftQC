@@ -7,7 +7,7 @@
 /// Combines two generators into a single generator of pairs.
 @inlinable
 public func zip<A: Sendable, B: Sendable>(_ a: Gen<A>, _ b: Gen<B>) -> Gen<(A, B)> {
-    Gen<(A, B)> { rng in (a._run(&rng), b._run(&rng)) }
+    Gen<(A, B)> { data in (try a._run(data), try b._run(data)) }
 }
 
 // MARK: - Higher-arity zip (3–10)

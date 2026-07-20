@@ -124,9 +124,9 @@ public struct SIMD8Arbitrary<Scalar: Arbitrary & SIMDScalar>: Arbitrary
 {
     public typealias Value = SIMD8<Scalar>
     public static var gen: Gen<SIMD8<Scalar>> {
-        Gen { rng in
+        Gen { data in
             var v = SIMD8<Scalar>()
-            for i in v.indices { v[i] = Scalar.gen._run(&rng) }
+            for i in v.indices { v[i] = try Scalar.gen._run(data) }
             return v
         }
     }
@@ -143,9 +143,9 @@ public struct SIMD16Arbitrary<Scalar: Arbitrary & SIMDScalar>: Arbitrary
 {
     public typealias Value = SIMD16<Scalar>
     public static var gen: Gen<SIMD16<Scalar>> {
-        Gen { rng in
+        Gen { data in
             var v = SIMD16<Scalar>()
-            for i in v.indices { v[i] = Scalar.gen._run(&rng) }
+            for i in v.indices { v[i] = try Scalar.gen._run(data) }
             return v
         }
     }

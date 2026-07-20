@@ -19,14 +19,16 @@ extension Gen where Value == SIMD2<Float> {
     /// Uses rejection sampling: generates random points in `[-1, 1]²` and
     /// normalizes those that fall inside the unit disk. Acceptance rate ≈ 78%.
     public static var unitCircle: Gen<SIMD2<Float>> {
-        Gen { rng in
-            while true {
-                let x = Float.random(in: -1...1, using: &rng)
-                let y = Float.random(in: -1...1, using: &rng)
-                let lenSq = x * x + y * y
-                if lenSq > 0 && lenSq <= 1 {
-                    let len = lenSq.squareRoot()
-                    return SIMD2(x / len, y / len)
+        Gen { data in
+            try data.withLegacyRNG { rng in
+                while true {
+                    let x = Float.random(in: -1...1, using: &rng)
+                    let y = Float.random(in: -1...1, using: &rng)
+                    let lenSq = x * x + y * y
+                    if lenSq > 0 && lenSq <= 1 {
+                        let len = lenSq.squareRoot()
+                        return SIMD2(x / len, y / len)
+                    }
                 }
             }
         }
@@ -45,15 +47,17 @@ extension Gen where Value == SIMD3<Float> {
     ///
     /// Uses rejection sampling inside the unit ball. Acceptance rate ≈ 52%.
     public static var unitSphere: Gen<SIMD3<Float>> {
-        Gen { rng in
-            while true {
-                let x = Float.random(in: -1...1, using: &rng)
-                let y = Float.random(in: -1...1, using: &rng)
-                let z = Float.random(in: -1...1, using: &rng)
-                let lenSq = x * x + y * y + z * z
-                if lenSq > 0 && lenSq <= 1 {
-                    let len = lenSq.squareRoot()
-                    return SIMD3(x / len, y / len, z / len)
+        Gen { data in
+            try data.withLegacyRNG { rng in
+                while true {
+                    let x = Float.random(in: -1...1, using: &rng)
+                    let y = Float.random(in: -1...1, using: &rng)
+                    let z = Float.random(in: -1...1, using: &rng)
+                    let lenSq = x * x + y * y + z * z
+                    if lenSq > 0 && lenSq <= 1 {
+                        let len = lenSq.squareRoot()
+                        return SIMD3(x / len, y / len, z / len)
+                    }
                 }
             }
         }
@@ -80,14 +84,16 @@ extension Gen where Value == SIMD2<Double> {
 
     /// Generates a uniformly distributed unit vector on the 2D unit circle (Double precision).
     public static var unitCircle: Gen<SIMD2<Double>> {
-        Gen { rng in
-            while true {
-                let x = Double.random(in: -1...1, using: &rng)
-                let y = Double.random(in: -1...1, using: &rng)
-                let lenSq = x * x + y * y
-                if lenSq > 0 && lenSq <= 1 {
-                    let len = lenSq.squareRoot()
-                    return SIMD2(x / len, y / len)
+        Gen { data in
+            try data.withLegacyRNG { rng in
+                while true {
+                    let x = Double.random(in: -1...1, using: &rng)
+                    let y = Double.random(in: -1...1, using: &rng)
+                    let lenSq = x * x + y * y
+                    if lenSq > 0 && lenSq <= 1 {
+                        let len = lenSq.squareRoot()
+                        return SIMD2(x / len, y / len)
+                    }
                 }
             }
         }
@@ -104,15 +110,17 @@ extension Gen where Value == SIMD3<Double> {
 
     /// Generates a uniformly distributed unit vector on the 3D unit sphere (Double precision).
     public static var unitSphere: Gen<SIMD3<Double>> {
-        Gen { rng in
-            while true {
-                let x = Double.random(in: -1...1, using: &rng)
-                let y = Double.random(in: -1...1, using: &rng)
-                let z = Double.random(in: -1...1, using: &rng)
-                let lenSq = x * x + y * y + z * z
-                if lenSq > 0 && lenSq <= 1 {
-                    let len = lenSq.squareRoot()
-                    return SIMD3(x / len, y / len, z / len)
+        Gen { data in
+            try data.withLegacyRNG { rng in
+                while true {
+                    let x = Double.random(in: -1...1, using: &rng)
+                    let y = Double.random(in: -1...1, using: &rng)
+                    let z = Double.random(in: -1...1, using: &rng)
+                    let lenSq = x * x + y * y + z * z
+                    if lenSq > 0 && lenSq <= 1 {
+                        let len = lenSq.squareRoot()
+                        return SIMD3(x / len, y / len, z / len)
+                    }
                 }
             }
         }

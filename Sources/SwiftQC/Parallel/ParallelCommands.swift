@@ -22,7 +22,7 @@ public struct ParallelEvent<Model: ParallelModel>: Sendable where
     public let opId: Int // A unique identifier for the operation in the sequence
     public let virtualThreadId: Int // The virtual thread this operation was primarily associated with for model state
     public let symbolicCommand: Model.CommandVar
-    public let concreteCommand: Model.CommandConcrete
+    public let concreteCommand: Model.CommandConcrete?
     public let modelResponse: Model.ResponseVar // From runFake on the virtualThreadId's model state
     public let actualResponse: Model.ResponseConcrete? // From runReal (SUT)
     public let modelStateBefore: Model.State // Model state of virtualThreadId before this command
@@ -33,7 +33,7 @@ public struct ParallelEvent<Model: ParallelModel>: Sendable where
         opId: Int,
         virtualThreadId: Int,
         symbolicCommand: Model.CommandVar,
-        concreteCommand: Model.CommandConcrete,
+        concreteCommand: Model.CommandConcrete?,
         modelResponse: Model.ResponseVar,
         actualResponse: Model.ResponseConcrete?,
         modelStateBefore: Model.State,
@@ -80,16 +80,7 @@ public struct ParallelExecutionResult<Model: ParallelModel>: Sendable where
     }
 }
 
-// Custom error for failures within the parallel runner itself or non-SUT failures.
-public struct ParallelRunnerError: Error, CustomStringConvertible, Sendable, Equatable {
-    public let message: String
-    public var description: String { message }
-
-    public init(message: String) { // Add public initializer
-        self.message = message
-    }
-
-    public static func == (lhs: ParallelRunnerError, rhs: ParallelRunnerError) -> Bool { // Add Equatable conformance
-        return lhs.message == rhs.message
-    }
-}
+// ParallelRunnerError has been replaced by SwiftQCError enum cases.
+// Kept as a deprecated typealias for backward compatibility.
+@available(*, deprecated, message: "Use SwiftQCError instead")
+public typealias ParallelRunnerError = SwiftQCError

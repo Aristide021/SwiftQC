@@ -1,5 +1,5 @@
 import XCTest
-@testable import SwiftQC // For ParallelRunnerError, DefaultableResponse etc.
+@testable import SwiftQC // For SwiftQCError, ParallelModel internals etc.
 import Synchronization
 
 // MARK: - SUT Implementations for Parallel Tests
@@ -46,7 +46,6 @@ actor ErrorThrowingSUT: Sendable {
     func increment() throws {
         incrementCallCount += 1
         if let throwOn = shouldThrowOnNthIncrement, incrementCallCount == throwOn {
-            print("[ErrorThrowingSUT] Intentionally throwing on increment #\(incrementCallCount)")
             throw SUTError(message: "Intentional SUT error on increment")
         }
         value += 1
@@ -55,7 +54,6 @@ actor ErrorThrowingSUT: Sendable {
     func getValue() throws -> Int {
         getValueCallCount += 1
         if let throwOn = shouldThrowOnNthGetValue, getValueCallCount == throwOn {
-            print("[ErrorThrowingSUT] Intentionally throwing on getValue #\(getValueCallCount)")
             throw SUTError(message: "Intentional SUT error on getValue")
         }
         return value
@@ -83,11 +81,10 @@ actor DivergentSUT: Sendable { // Cannot inherit from an actor; use composition 
         actualIncrements += 1
     }
 
-    func getValue() async -> Int { // Make async to call internalCounter
+    func getValue() async -> Int {
         let currentValue = await internalCounter.getValue()
         if let divergeTarget = divergeOnGetValueAfterIncrements, actualIncrements >= divergeTarget {
-            print("[DivergentSUT] Intentionally diverging. Returning \(currentValue + 100) instead of \(currentValue)")
-            return currentValue + 100 // Divergent value
+            return currentValue + 100
         }
         return currentValue
     }
@@ -136,8 +133,8 @@ struct LenientSimpleParallelCounterModel: ParallelModel {
         }
     }
     static func runCommandMonad<A: Sendable>(_ action: @escaping CommandMonad<A>) -> IOMonad<A> { IOMonad(action) }
-    static func concretizeCommand(_ cmd: CommandVar, resolver: @Sendable (Var<ReferenceType>) -> ReferenceType) -> CommandConcrete { cmd }
-    static func areResponsesEquivalent(symbolicResponse: ResponseVar, concreteResponse: ResponseConcrete, resolver: @Sendable (Var<ReferenceType>) -> ReferenceType) -> Bool {
+    static func concretizeCommand(_ cmd: CommandVar, resolver: @Sendable (Var<ReferenceType>) throws -> ReferenceType) throws -> CommandConcrete { cmd }
+    static func areResponsesEquivalent(symbolicResponse: ResponseVar, concreteResponse: ResponseConcrete, resolver: @Sendable (Var<ReferenceType>) throws -> ReferenceType) throws -> Bool {
         switch (symbolicResponse, concreteResponse) { // Lenient for getValue
             case (.ackIncrement, .ackIncrement): return true
             case (.value(_), .value(_)): return true // Type match, value diff handled by property
@@ -181,9 +178,9 @@ struct ModelForErrorSUT: ParallelModel {
         }
     }
     static func runCommandMonad<A: Sendable>(_ action: @escaping CommandMonad<A>) -> IOMonad<A> { IOMonad(action) }
-    static func concretizeCommand(_ cmd: CommandVar, resolver: @Sendable (Var<ReferenceType>) -> ReferenceType) -> CommandConcrete { cmd }
+    static func concretizeCommand(_ cmd: CommandVar, resolver: @Sendable (Var<ReferenceType>) throws -> ReferenceType) throws -> CommandConcrete { cmd }
     // Strict equivalence for when no error is thrown
-    static func areResponsesEquivalent(symbolicResponse: ResponseVar, concreteResponse: ResponseConcrete, resolver: @Sendable (Var<ReferenceType>) -> ReferenceType) -> Bool { symbolicResponse == concreteResponse }
+    static func areResponsesEquivalent(symbolicResponse: ResponseVar, concreteResponse: ResponseConcrete, resolver: @Sendable (Var<ReferenceType>) throws -> ReferenceType) throws -> Bool { symbolicResponse == concreteResponse }
 
     static func defaultResponse(for cmd: CommandVar, state: State) -> ResponseVar {
         return .ackIncrement
@@ -216,8 +213,8 @@ struct ModelForDivergentSUT: ParallelModel {
         }
     }
     static func runCommandMonad<A: Sendable>(_ action: @escaping CommandMonad<A>) -> IOMonad<A> { IOMonad(action) }
-    static func concretizeCommand(_ cmd: CommandVar, resolver: @Sendable (Var<ReferenceType>) -> ReferenceType) -> CommandConcrete { cmd }
-    static func areResponsesEquivalent(symbolicResponse: ResponseVar, concreteResponse: ResponseConcrete, resolver: @Sendable (Var<ReferenceType>) -> ReferenceType) -> Bool { symbolicResponse == concreteResponse }
+    static func concretizeCommand(_ cmd: CommandVar, resolver: @Sendable (Var<ReferenceType>) throws -> ReferenceType) throws -> CommandConcrete { cmd }
+    static func areResponsesEquivalent(symbolicResponse: ResponseVar, concreteResponse: ResponseConcrete, resolver: @Sendable (Var<ReferenceType>) throws -> ReferenceType) throws -> Bool { symbolicResponse == concreteResponse }
     
     static func defaultResponse(for cmd: CommandVar, state: State) -> ResponseVar {
         return .ackIncrement
@@ -245,16 +242,11 @@ class ParallelTests: XCTestCase {
             let overallErrorDescription = executionResult.overallError?.localizedDescription ?? "nil"
             XCTAssertNil(executionResult.overallError, "Expected no overall error from runner with lenient model. Error: \(overallErrorDescription)", file: #filePath, line: #line)
             
-            let successfulIncrements = executionResult.events.filter { $0.symbolicCommand == .increment && $0.sutError == nil }.count
-            print("Lenient Model - Successful SUT increments: \(successfulIncrements)")
-            // To check final SUT state properly, we'd need to get the final SUT state.
-            // For now, we check that no errors were reported by the runner itself.
+            let _ = executionResult.events.filter { $0.symbolicCommand == .increment && $0.sutError == nil }.count
         }
 
         if case .falsified(_, let error, _, _) = result {
             XCTFail("Parallel test (lenient model) failed but expected success. Error: \(error.localizedDescription)")
-        } else {
-            print("Test testParallelCounter_SuccessfulRun_WithLenientModel: PASSED.")
         }
     }
 
@@ -282,10 +274,8 @@ class ParallelTests: XCTestCase {
         XCTAssertNotNil(execResult.overallError, "The ParallelExecutionResult within TestResult.falsified should contain the error from the minimal failing run.")
         XCTAssertNotNil(finalErrorAfterShrinking, "The error in TestResult.falsified should be non-nil.")
         XCTAssertTrue(shrinks >= 0)
-        print("Test testParallel_SUTErrorPropagation: FALSIFIED as expected. Final error type after shrinking: \(type(of: finalErrorAfterShrinking)), message: \"\(finalErrorAfterShrinking.localizedDescription)\". Shrinks: \(shrinks)")
-
-        // Check if the final error is either the SUTError or a ParallelRunnerError
-        XCTAssertTrue(finalErrorAfterShrinking is ErrorThrowingSUT.SUTError || finalErrorAfterShrinking is ParallelRunnerError, "Final error should be SUTError OR ParallelRunnerError. Actual: \(type(of: finalErrorAfterShrinking))")
+        // Check if the final error is either the SUTError or a SwiftQCError
+        XCTAssertTrue(finalErrorAfterShrinking is ErrorThrowingSUT.SUTError || finalErrorAfterShrinking is SwiftQCError, "Final error should be SUTError OR SwiftQCError. Actual: \(type(of: finalErrorAfterShrinking))")
 
         // Check if the events list contains the SUT error if the final error is indeed the SUTError
         if finalErrorAfterShrinking is ErrorThrowingSUT.SUTError {
@@ -315,12 +305,11 @@ class ParallelTests: XCTestCase {
             XCTFail("Expected .falsified due to divergence. Got \(result)"); return
         }
         XCTAssertNotNil(execResult.overallError, "ExecutionResult should have an overallError for divergence.")
-        XCTAssertTrue(errorFromTestResult is ParallelRunnerError, "Error in TestResult should be ParallelRunnerError for divergence. Got: \(type(of: errorFromTestResult)) - \(errorFromTestResult.localizedDescription)")
-        if let runnerError = errorFromTestResult as? ParallelRunnerError {
-            XCTAssertTrue(runnerError.message.contains("Parallel Divergence"), "Error message should indicate divergence. Was: '\(runnerError.message)'")
+        XCTAssertTrue(errorFromTestResult is SwiftQCError, "Error in TestResult should be SwiftQCError for divergence. Got: \(type(of: errorFromTestResult)) - \(errorFromTestResult.localizedDescription)")
+        if let qcError = errorFromTestResult as? SwiftQCError {
+            XCTAssertTrue(qcError.isDivergence, "Error should indicate divergence. Got: \(qcError)")
         }
         XCTAssertTrue(shrinks >= 0)
-        print("Test testParallel_ModelSUTDivergence: FALSIFIED as expected. Error: \(errorFromTestResult.localizedDescription). Shrinks: \(shrinks)");
     }
 
     func testParallel_PropertyFailure() async {
@@ -335,9 +324,8 @@ class ParallelTests: XCTestCase {
         ) { @Sendable (executionResult: ParallelExecutionResult<LenientSimpleParallelCounterModel>) in
             XCTAssertNil(executionResult.overallError, "Runner should not report an error before property runs.", file: #filePath, line: #line)
             let successfulIncrements = executionResult.events.filter { $0.symbolicCommand == .increment && $0.sutError == nil }.count
-            if successfulIncrements >= 0 { // Always true, but to have a place to throw
-                print("Intentional property failure: Forcing error because increments is \(successfulIncrements)")
-                throw PropertyError() // Cause the property to fail
+            if successfulIncrements >= 0 {
+                throw PropertyError()
             }
         }
 
@@ -346,7 +334,6 @@ class ParallelTests: XCTestCase {
         }
         XCTAssertNotNil(execResult.overallError, "ExecutionResult should have an overallError from property.")
         XCTAssertTrue(error is PropertyError, "Error should be the PropertyError. Got: \(type(of: error))")
-        XCTAssertTrue(shrinks >= 0) // Shrinking should still run on the command plan
-        print("Test testParallel_PropertyFailure: CORRECTLY FALSIFIED with property error. Shrinks: \(shrinks)")
+        XCTAssertTrue(shrinks >= 0)
     }
 }

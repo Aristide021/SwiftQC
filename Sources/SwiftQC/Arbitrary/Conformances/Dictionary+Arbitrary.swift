@@ -57,14 +57,14 @@ public struct ArbitraryDictionary<KeyArbitraryType: Arbitrary, ValueArbitraryTyp
 
     // gen must return Gen<Self.Value>
     public static var gen: Gen<Self.Value> {
-        // Use the generic parameters KeyArbitraryType and ValueArbitraryType
-        let pairGen = zip(KeyArbitraryType.gen, ValueArbitraryType.gen) // Produces Gen<(KeyArbitraryType.Value, ValueArbitraryType.Value)>
-        let countGen = Gen.int(in: 0...50)
-        let pairArrayGen = pairGen.array(of: countGen) // Produces Gen<[(KeyArbitraryType.Value, ValueArbitraryType.Value)]>
-
-        // Map to Self.Value (Dictionary<KeyArbitraryType.Value, ValueArbitraryType.Value>)
-        return pairArrayGen.map { pairs -> Self.Value in
-             return Self.Value(pairs, uniquingKeysWith: { first, _ in first })
+        let pairGen = zip(KeyArbitraryType.gen, ValueArbitraryType.gen)
+        return Gen<Self.Value> { data in
+            let pairs = try data.drawArray(
+                of: { try pairGen._run(data) },
+                minCount: 0,
+                maxCount: 50
+            )
+            return Self.Value(pairs, uniquingKeysWith: { first, _ in first })
         }
     }
 

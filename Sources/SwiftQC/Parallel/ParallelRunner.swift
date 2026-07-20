@@ -8,9 +8,6 @@
 
 // File: Sources/SwiftQC/Parallel/ParallelRunner.swift
 
-#if canImport(Testing)
-import Testing // For Issue.record, Comment, SourceLocation
-#endif
 import Foundation // For NSLock
 
 // MARK: - Early Exit Flag
@@ -108,13 +105,11 @@ private actor Orchestrator<Model: ParallelModel> where
 private actor SUTReferenceManager<Model: ParallelModel> where Model.ReferenceType: Sendable {
     private var refMap: [Var<Model.ReferenceType>: Model.ReferenceType] = [:]
 
-    func getResolver() -> @Sendable (Var<Model.ReferenceType>) -> Model.ReferenceType {
-        // Get a fresh snapshot of the current reference map
-        // This provides better consistency than long-lived captured maps
+    func getResolver() -> @Sendable (Var<Model.ReferenceType>) throws -> Model.ReferenceType {
         let currentRefs = self.refMap
         return { symbolicVar in
             guard let concreteRef = currentRefs[symbolicVar] else {
-                fatalError("SUT Task Resolver: No concrete reference for symbolic Var \(symbolicVar.id). Available: \(currentRefs.keys.map(\.id))")
+                throw SwiftQCError.resolverFailed(varId: symbolicVar.id, availableIds: currentRefs.keys.map(\.id))
             }
             return concreteRef
         }
@@ -260,13 +255,8 @@ public func parallel<Model: ParallelModel & Sendable, SUT_Runner>(
         // Report final minimal counterexample
         reporter.reportFinalCounterexample(description: propertyName, input: minimalPlan, error: minimalError, file: file, line: line)
         
-        // Record issue for Swift Testing integration (only when running inside a Swift Testing test)
         let failureComment = "Minimal failing parallel command sequence for '\(propertyName)' (length \(minimalPlan.count)). Seed: \(effectiveSeed)."
-        #if canImport(Testing)
-        if Test.current != nil {
-            Issue.record(minimalError, Comment(rawValue: failureComment), sourceLocation: SourceLocation(fileID: String(describing: file), filePath: String(describing: file), line: Int(line), column: 0))
-        }
-        #endif
+        FailureRecordingHook.current?(minimalError, failureComment, file, line)
         
         return .falsified(value: minimalResult, error: minimalError, shrinks: shrinkCount, seed: effectiveSeed)
     } else {
@@ -289,13 +279,27 @@ private func generateParallelShrinkCandidates<Model: ParallelModel & Sendable>(
     for i in commandPlan.indices {
         var shrunkPlan = commandPlan
         shrunkPlan.remove(at: i)
-        if !shrunkPlan.isEmpty { // Avoid adding empty list twice
+        if !shrunkPlan.isEmpty {
             candidates.append(shrunkPlan)
         }
     }
-    // TODO: Add individual command shrinking using Model.shrinkParallelCommand here
-    // This would require more context (model states at the point of each command in the plan)
-    // For P1, removing operations is the primary strategy.
+
+    // Strategy 2: Shrink individual commands using Model.shrinkParallelCommand.
+    // Simulate model states to provide context for shrinking each command.
+    let maxThread = commandPlan.map(\.virtualThreadId).max() ?? 0
+    var threadStates = Array(repeating: Model.initialState, count: maxThread + 1)
+    for (index, op) in commandPlan.enumerated() {
+        let stateSnapshot = threadStates
+        let shrunkCmds = Model.shrinkParallelCommand(stateSnapshot, op.symbolic)
+        for shrunkCmd in shrunkCmds {
+            var candidate = commandPlan
+            candidate[index] = (op.opId, shrunkCmd, op.virtualThreadId)
+            candidates.append(candidate)
+        }
+        if case .right((let nextState, _)) = Model.runFake(op.symbolic, inState: threadStates[op.virtualThreadId]) {
+            threadStates[op.virtualThreadId] = nextState
+        }
+    }
 
     // Sort by length and then by opId sequence to ensure deterministic order of candidates for testing
     return candidates.sorted {
@@ -356,9 +360,9 @@ private func executeParallelRunInternal<Model: ParallelModel & Sendable, SUT_Run
                 let taskLocalModelState = initialModelStatesForRun[virtualThreadIdForModel]
                 let taskLocalModelRefMap: [Var<Model.ReferenceType>: Model.ReferenceType] = [:]
 
-                let taskLocalModelResolver: @Sendable (Var<Model.ReferenceType>) -> Model.ReferenceType = { vSym in
+                let taskLocalModelResolver: @Sendable (Var<Model.ReferenceType>) throws -> Model.ReferenceType = { vSym in
                      guard let cRef = taskLocalModelRefMap[vSym] else {
-                        fatalError("Task local model resolver fail for Var \(vSym.id). Task local map is empty.")
+                        throw SwiftQCError.resolverFailed(varId: vSym.id, availableIds: taskLocalModelRefMap.keys.map(\.id))
                      }
                      return cRef
                 }
@@ -374,8 +378,8 @@ private func executeParallelRunInternal<Model: ParallelModel & Sendable, SUT_Run
                     modelStateAfterOp = nextState
                     modelResponseOp = response
                 case .left(let precondFailure):
-                    let err = ParallelRunnerError(message: "Model Inconsistency: Planned op \(symbolicCmd) opId \(opId) failed model precondition during SUT phase. Error: \(precondFailure)")
-                    let dummyConcreteCmd = _modelType.concretizeCommand(symbolicCmd, resolver: taskLocalModelResolver)
+                    let err = SwiftQCError.modelInconsistency(opId: opId, command: "\(symbolicCmd)", detail: "\(precondFailure)")
+                    let dummyConcreteCmd = try? _modelType.concretizeCommand(symbolicCmd, resolver: taskLocalModelResolver)
                     let dummyModelResponse = _modelType.defaultResponse(for: symbolicCmd, state: modelStateBeforeOp)
                     return ParallelEvent(opId: opId, virtualThreadId: virtualThreadIdForModel, symbolicCommand: symbolicCmd,
                                          concreteCommand: dummyConcreteCmd, modelResponse: dummyModelResponse,
@@ -384,7 +388,18 @@ private func executeParallelRunInternal<Model: ParallelModel & Sendable, SUT_Run
                 }
 
                 let sutOpResolver = await sutRefManager.getResolver()
-                let concreteCommand = _modelType.concretizeCommand(symbolicCmd, resolver: sutOpResolver)
+                let concreteCommand: Model.CommandConcrete
+                do {
+                    concreteCommand = try _modelType.concretizeCommand(symbolicCmd, resolver: sutOpResolver)
+                } catch {
+                    earlyExitFlag.set()
+                    return ParallelEvent(
+                        opId: opId, virtualThreadId: virtualThreadIdForModel, symbolicCommand: symbolicCmd,
+                        concreteCommand: nil, modelResponse: _modelType.defaultResponse(for: symbolicCmd, state: modelStateBeforeOp),
+                        actualResponse: nil, modelStateBefore: modelStateBeforeOp,
+                        modelStateAfter: modelStateAfterOp, sutError: error
+                    )
+                }
 
                 // Fast early-exit: if another task already found a SUT error, skip the
                 // expensive SUT call entirely. Return a placeholder event so the task group
@@ -436,8 +451,8 @@ private func executeParallelRunInternal<Model: ParallelModel & Sendable, SUT_Run
     var finalSimulatedModelStates = await orchestrator.getInitialModelStates() // Start from initial states
 
     for event in eventHistory {
-        let shouldSkipModelUpdate = event.sutError != nil && 
-                                   !((event.sutError as? ParallelRunnerError)?.message.contains("Model Inconsistency") ?? false)
+        let shouldSkipModelUpdate = event.sutError != nil &&
+                                   !((event.sutError as? SwiftQCError)?.isModelInconsistency ?? false)
 
         if !shouldSkipModelUpdate {
             let modelStateForThisCmdInFinalSim = finalSimulatedModelStates[event.virtualThreadId]
@@ -460,7 +475,7 @@ private func executeParallelRunInternal<Model: ParallelModel & Sendable, SUT_Run
     for event in eventHistory {
         if let sutErr = event.sutError {
             if sutErr is CancellationError { continue }
-            if let runnerErr = sutErr as? ParallelRunnerError, runnerErr.message.contains("Model Inconsistency") {
+            if let qcErr = sutErr as? SwiftQCError, qcErr.isModelInconsistency {
                 continue
             }
             overallErrorInternal = sutErr
@@ -474,13 +489,20 @@ private func executeParallelRunInternal<Model: ParallelModel & Sendable, SUT_Run
             // Only evaluate events that didn't have a SUT error reported (as that would have been caught above)
             if let actualResp = event.actualResponse {
                 let sutResolverForEquivalence = await sutRefManager.getResolver()
-                if !Model.areResponsesEquivalent(symbolicResponse: event.modelResponse, concreteResponse: actualResp, resolver: sutResolverForEquivalence) {
-                    overallErrorInternal = ParallelRunnerError(message: "Parallel Divergence: OpId \(event.opId), Cmd \(event.concreteCommand), ModelResp \(event.modelResponse), SUTResp \(actualResp)")
-                    break // Found the first divergence
+                let equivalent: Bool
+                do {
+                    equivalent = try Model.areResponsesEquivalent(symbolicResponse: event.modelResponse, concreteResponse: actualResp, resolver: sutResolverForEquivalence)
+                } catch {
+                    overallErrorInternal = SwiftQCError.parallelResolverError(opId: event.opId, command: String(describing: event.concreteCommand), detail: "\(error)")
+                    break
                 }
-            } else { // No SUT error, but actualResponse is nil
-                overallErrorInternal = ParallelRunnerError(message: "Parallel Critical: Nil SUT response without error for OpId \(event.opId), Cmd \(event.concreteCommand)")
-                break // Found the first critical nil response
+                if !equivalent {
+                    overallErrorInternal = SwiftQCError.parallelDivergence(opId: event.opId, command: String(describing: event.concreteCommand), modelResponse: "\(event.modelResponse)", sutResponse: "\(actualResp)")
+                    break
+                }
+            } else {
+                overallErrorInternal = SwiftQCError.parallelNilSUTResponse(opId: event.opId, command: String(describing: event.concreteCommand))
+                break
             }
         }
     }

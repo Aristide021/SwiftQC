@@ -2,610 +2,208 @@ import ArgumentParser
 import SwiftQC
 import Foundation
 
-// MARK: - Main CLI Structure
+// MARK: - Root command
 
 @main
 struct SwiftQCCLI: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "swiftqc",
-        abstract: "A command-line interface for SwiftQC property-based testing",
-        version: "1.0.0",
-        subcommands: [Run.self, Stateful.self, Interactive.self, Examples.self],
+        abstract: "Property-based testing for Swift",
+        version: "2.0.0",
+        subcommands: [Run.self, List.self, Scan.self],
         defaultSubcommand: Run.self
     )
 }
 
-// MARK: - Missing ConsoleReporter Implementation
-
-struct ConsoleReporter: Reporter {
-    public func reportSuccess(description: String, iterations: Int) {
-        print("✅ \(description): \(iterations) tests passed")
-    }
-    
-    public func reportFailure<T>(description: String, input: T, error: Error, file: StaticString, line: UInt) {
-        print("❌ \(description): Failed")
-        print("   Input: \(input)")
-        print("   Error: \(error)")
-        print("   Location: \(file):\(line)")
-    }
-    
-    public func reportShrinkProgress<T>(from: T, to: T) {
-        print("🔍 Shrinking: \(from) → \(to)")
-    }
-    
-    public func reportFinalCounterexample<T>(description: String, input: T, error: Error, file: StaticString, line: UInt) {
-        print("🎯 FINAL COUNTEREXAMPLE for '\(description)':")
-        print("   Minimal input: \(input)")
-        print("   Error: \(error)")
-        print("   Location: \(file):\(line)")
-    }
-}
-
-// MARK: - Run Command
+// MARK: - swiftqc run (default)
 
 extension SwiftQCCLI {
     struct Run: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Run property-based tests"
+            commandName: "run",
+            abstract: "Run property-based tests (TUI when interactive, CI mode otherwise)"
         )
-        
+
         @Option(name: .shortAndLong, help: "Number of test iterations")
         var count: Int = 100
-        
-        @Option(name: .shortAndLong, help: "Random seed for reproducible testing")
+
+        @Option(name: .shortAndLong, help: "Fixed seed for reproducibility")
         var seed: UInt64?
-        
-        @Option(name: .shortAndLong, help: "Reporter type: console, json, verbose")
-        var reporter: String = "console"
-        
-        @Flag(name: .long, help: "Show verbose output")
-        var verbose: Bool = false
-        
-        @Argument(help: "Property tests to run (or 'all' for built-in examples)")
-        var properties: [String] = ["all"]
-        
+
+        @Flag(name: .long, help: "Disable the live TUI (plain text output)")
+        var noTUI: Bool = false
+
+        @Flag(name: .long, help: "Emit JSON instead of plain text (implies --no-tui)")
+        var json: Bool = false
+
         func run() async throws {
-            let selectedReporter = createReporter(type: reporter, verbose: verbose)
-            
-            if properties.contains("all") || properties.isEmpty {
-                await runAllBuiltInProperties(count: count, seed: seed, reporter: selectedReporter)
+            let isTTY = isatty(STDOUT_FILENO) != 0 && isatty(STDIN_FILENO) != 0
+            if !json && !noTUI && isTTY {
+                await runWithTUI()
             } else {
-                for property in properties {
-                    await runNamedProperty(property, count: count, seed: seed, reporter: selectedReporter)
-                }
+                let exitCode = await runCI()
+                throw ExitCode(exitCode)
             }
         }
-        
-        private func createReporter(type: String, verbose: Bool) -> Reporter {
-            switch type.lowercased() {
-            case "json":
-                return JSONReporter()
-            case "verbose":
-                return VerboseReporter()
-            case "console":
-                return ConsoleReporter()
-            default:
-                return ConsoleReporter()
-            }
+
+        // MARK: TUI (interactive workspace)
+
+        private func runWithTUI() async {
+            await runInteractiveTUI(defs: Self.builtInDefs(),
+                                     countOverride: count != 100 ? count : nil,
+                                     seedOverride: seed)
         }
-        
-        private func runAllBuiltInProperties(count: Int, seed: UInt64?, reporter: Reporter) async {
-            print("🧪 Running SwiftQC Property Tests")
-            print("================================")
-            
-            // Integer properties
-            let intResult = await forAll(
-                "Integer addition is commutative", 
-                count: count, 
-                seed: seed, 
-                reporter: reporter,
-                types: Int.self,
-                Int.self
-            ) { (a: Int, b: Int) in
-                assert(a + b == b + a, "Addition should be commutative")
-            }
-            printResult("Integer commutativity", intResult)
-            
-            // String properties
-            let stringResult = await forAll(
-                "String concatenation length", 
-                count: count, 
-                seed: seed, 
-                reporter: reporter,
-                types: String.self,
-                String.self
-            ) { (s1: String, s2: String) in
-                let concatenated = s1 + s2
-                assert(concatenated.count == s1.count + s2.count, "Concatenated length should equal sum of parts")
-            }
-            printResult("String concatenation", stringResult)
-            
-            // Array properties
-            let arrayResult = await forAll(
-                "Array reverse twice returns original", 
-                count: count, 
-                seed: seed, 
-                reporter: reporter,
-                { (arr: [Int]) in
-                    let doubleReversed = arr.reversed().reversed()
-                    assert(Array(doubleReversed) == arr, "Double reverse should return original")
-                },
-                [Int].self
-            )
-            printResult("Array reverse", arrayResult)
-            
-            // Sorting properties
-            let sortResult = await forAll(
-                "Sorted array is non-decreasing", 
-                count: count, 
-                seed: seed, 
-                reporter: reporter,
-                { (arr: [Int]) in
-                    let sorted = arr.sorted()
-                    for i in 0..<sorted.count - 1 {
-                        assert(sorted[i] <= sorted[i + 1], "Sorted array should be non-decreasing")
+
+        // MARK: CI / plain mode
+
+        private func runCI() async -> Int32 {
+            var cfg = WorkspaceConfig.load()
+            cfg.iterations = count
+            if let s = seed { cfg.seed = s; cfg.lastFixedSeed = s }
+            let runner = CIRunner(defs: Self.builtInDefs(), config: cfg, jsonOutput: json)
+            return Int32(await runner.run())
+        }
+
+        // MARK: Built-in property definitions
+
+        static func builtInDefs() -> [PropertyDef] {
+            [
+                PropertyDef(name: "Integer addition is commutative", testType: .property) { config in
+                    _ = await forAll("Integer addition is commutative",
+                        count: config.iterations, seed: config.seed, reporter: SilentReporter(),
+                        types: Int.self, Int.self) { (a: Int, b: Int) in
+                        if a &+ b != b &+ a {
+                            throw TestFailureError(message: "commutativity violated: \(a) + \(b)")
+                        }
                     }
                 },
-                [Int].self
-            )
-            printResult("Array sorting", sortResult)
-        }
-        
-        private func runNamedProperty(_ name: String, count: Int, seed: UInt64?, reporter: Reporter) async {
-            switch name.lowercased() {
-            case "arithmetic", "math":
-                await runArithmeticProperties(count: count, seed: seed, reporter: reporter)
-            case "strings":
-                await runStringProperties(count: count, seed: seed, reporter: reporter)
-            case "arrays", "collections":
-                await runArrayProperties(count: count, seed: seed, reporter: reporter)
-            case "sorting":
-                await runSortingProperties(count: count, seed: seed, reporter: reporter)
-            default:
-                print("❌ Unknown property: \(name)")
-                print("Available properties: arithmetic, strings, arrays, sorting")
-            }
-        }
-        
-        private func runArithmeticProperties(count: Int, seed: UInt64?, reporter: Reporter) async {
-            print("🔢 Arithmetic Properties")
-            print("========================")
-            
-            let commutativeResult = await forAll(
-                "Addition is commutative", 
-                count: count, 
-                seed: seed, 
-                reporter: reporter,
-                types: Int.self,
-                Int.self
-            ) { (a: Int, b: Int) in
-                assert(a + b == b + a)
-            }
-            printResult("Addition commutativity", commutativeResult)
-            
-            let associativeResult = await forAll(
-                "Addition is associative", 
-                count: count, 
-                seed: seed, 
-                reporter: reporter,
-                types: Int.self,
-                Int.self,
-                Int.self
-            ) { (a: Int, b: Int, c: Int) in
-                assert((a + b) + c == a + (b + c))
-            }
-            printResult("Addition associativity", associativeResult)
-            
-            let identityResult = await forAll(
-                "Zero is additive identity", 
-                count: count, 
-                seed: seed, 
-                reporter: reporter,
-                { (n: Int) in
-                    assert(n + 0 == n && 0 + n == n)
-                },
-                Int.self
-            )
-            printResult("Additive identity", identityResult)
-        }
-        
-        private func runStringProperties(count: Int, seed: UInt64?, reporter: Reporter) async {
-            print("📝 String Properties")
-            print("====================")
-            
-            let lengthResult = await forAll(
-                "Concatenation length property", 
-                count: count, 
-                seed: seed, 
-                reporter: reporter,
-                types: String.self,
-                String.self
-            ) { (s1: String, s2: String) in
-                assert((s1 + s2).count == s1.count + s2.count)
-            }
-            printResult("String concatenation", lengthResult)
-            
-            let emptyResult = await forAll(
-                "Empty string is concatenation identity", 
-                count: count, 
-                seed: seed, 
-                reporter: reporter,
-                { (s: String) in
-                    assert(s + "" == s && "" + s == s)
-                },
-                String.self
-            )
-            printResult("String identity", emptyResult)
-        }
-        
-        private func runArrayProperties(count: Int, seed: UInt64?, reporter: Reporter) async {
-            print("📋 Array Properties")
-            print("===================")
-            
-            let reverseResult = await forAll(
-                "Double reverse returns original", 
-                count: count, 
-                seed: seed, 
-                reporter: reporter,
-                { (arr: [Int]) in
-                    assert(Array(arr.reversed().reversed()) == arr)
-                },
-                [Int].self
-            )
-            printResult("Array reverse", reverseResult)
-            
-            let countResult = await forAll(
-                "Map preserves count", 
-                count: count, 
-                seed: seed, 
-                reporter: reporter,
-                { (arr: [Int]) in
-                    let mapped = arr.map { $0 * 2 }
-                    assert(mapped.count == arr.count)
-                },
-                [Int].self
-            )
-            printResult("Map count preservation", countResult)
-        }
-        
-        private func runSortingProperties(count: Int, seed: UInt64?, reporter: Reporter) async {
-            print("🔢 Sorting Properties")
-            print("=====================")
-            
-            let orderedResult = await forAll(
-                "Sorted array is ordered", 
-                count: count, 
-                seed: seed, 
-                reporter: reporter,
-                { (arr: [Int]) in
-                    let sorted = arr.sorted()
-                    for i in 0..<sorted.count - 1 {
-                        assert(sorted[i] <= sorted[i + 1])
+                PropertyDef(name: "String concatenation length", testType: .property) { config in
+                    _ = await forAll("String concatenation length",
+                        count: config.iterations, seed: config.seed, reporter: SilentReporter(),
+                        types: String.self, String.self) { (s1: String, s2: String) in
+                        let c = s1 + s2
+                        if c.count != s1.count + s2.count {
+                            throw TestFailureError(message: "length \(c.count) ≠ \(s1.count) + \(s2.count)")
+                        }
                     }
                 },
-                [Int].self
-            )
-            printResult("Sort ordering", orderedResult)
-            
-            let idempotentResult = await forAll(
-                "Sort is idempotent", 
-                count: count, 
-                seed: seed, 
-                reporter: reporter,
-                { (arr: [Int]) in
-                    let sorted = arr.sorted()
-                    assert(sorted.sorted() == sorted)
+                PropertyDef(name: "Array double-reverse is identity", testType: .property) { config in
+                    _ = await forAll("Array double-reverse is identity",
+                        count: config.iterations, seed: config.seed, reporter: SilentReporter(),
+                        { (arr: [Int]) in
+                            if Array(arr.reversed().reversed()) != arr {
+                                throw TestFailureError(message: "double-reverse changed \(arr)")
+                            }
+                        },
+                        [Int].self)
                 },
-                [Int].self
-            )
-            printResult("Sort idempotence", idempotentResult)
-        }
-        
-        private func printResult<T>(_ name: String, _ result: TestResult<T>) {
-            switch result {
-            case .succeeded(let testsRun):
-                print("✅ \(name): \(testsRun) tests passed")
-            case .falsified(let value, let error, let shrinks, let seed):
-                print("❌ \(name): Failed after \(shrinks) shrinks")
-                print("   Counterexample: \(value)")
-                print("   Error: \(error)")
-                print("   Seed: \(String(describing: seed))")
-            }
+                PropertyDef(name: "Sort is idempotent", testType: .property) { config in
+                    _ = await forAll("Sort is idempotent",
+                        count: config.iterations, seed: config.seed, reporter: SilentReporter(),
+                        { (arr: [Int]) in
+                            let sorted = arr.sorted()
+                            if sorted.sorted() != sorted {
+                                throw TestFailureError(message: "sort not idempotent on \(arr)")
+                            }
+                        },
+                        [Int].self)
+                },
+            ]
         }
     }
 }
 
-// MARK: - Stateful Command
+// MARK: - swiftqc list
 
 extension SwiftQCCLI {
-    struct Stateful: AsyncParsableCommand {
+    struct List: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Run stateful property-based tests"
+            commandName: "list",
+            abstract: "List properties that would be run (dry run)"
         )
-        
-        @Option(name: .shortAndLong, help: "Number of test iterations")
-        var count: Int = 100
-        
-        @Option(name: .shortAndLong, help: "Random seed for reproducible testing")
-        var seed: UInt64?
-        
+
         func run() async throws {
-            print("🔄 Stateful Testing")
-            print("===================")
-            print("Stateful testing requires implementing a StateModel.")
-            print("This feature demonstrates SwiftQC's stateful testing capabilities")
-            print("but requires custom model implementation for your specific system.")
+            print("Properties:")
+            for (i, name) in Run.builtInDefs().map({ $0.name }).enumerated() {
+                print("  \(i + 1).  \(name)")
+            }
         }
     }
-    
-    struct Interactive: AsyncParsableCommand {
+}
+
+// MARK: - swiftqc scan
+
+extension SwiftQCCLI {
+    struct Scan: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Interactive SwiftQC session"
+            commandName: "scan",
+            abstract: "Scan a Swift package and report what SwiftQC can infer"
         )
-        
+
+        @Argument(help: "Directory to scan (default: current directory)")
+        var path: String = "."
+
         func run() async throws {
-            print("🎮 SwiftQC Interactive Mode")
-            print("============================")
-            print("Welcome to SwiftQC! Type commands to interact with generators.")
-            print("Available commands:")
-            print("  gen <type> [count] - Generate values (int, string, bool, array)")
-            print("  prop <name>        - Run a property test")
-            print("  seed <number>      - Set random seed")
-            print("  help               - Show this help")
-            print("  quit               - Exit")
-            print()
-            
-            var currentSeed: UInt64? = nil
-            var xoshiro = Xoshiro(seed: 0)
-            
-            while true {
-                print("swiftqc> ", terminator: "")
-                guard let input = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !input.isEmpty else { continue }
-                
-                let parts = input.split(separator: " ").map(String.init)
-                let command = parts[0].lowercased()
-                
-                switch command {
-                case "quit", "exit", "q":
-                    print("Goodbye! 👋")
-                    return
-                    
-                case "help", "h":
-                    print("""
-                    Available commands:
-                      gen int [count]     - Generate random integers
-                      gen string [count]  - Generate random strings  
-                      gen bool [count]    - Generate random booleans
-                      gen array [count]   - Generate random arrays
-                      prop arithmetic     - Test arithmetic properties
-                      prop strings        - Test string properties
-                      seed <number>       - Set random seed for reproducibility
-                      help                - Show this help
-                      quit                - Exit interactive mode
-                    """)
-                    
-                case "gen":
-                    guard parts.count >= 2 else {
-                        print("Usage: gen <type> [count]")
-                        continue
+            let dir = URL(fileURLWithPath: path).standardizedFileURL
+            print("Scanning \(dir.path)…\n")
+
+            let scan = await Task.detached { PackageScanner(directory: dir).scan() }.value
+            let inferred = InferenceEngine().infer(from: scan)
+
+            // ── Raw scan summary ───────────────────────────────────────────
+            print("  files      \(scan.scannedFileCount)")
+            print("  types      \(scan.types.count)")
+            print("  functions  \(scan.functions.count)")
+            print("")
+
+            // ── Inferred properties ────────────────────────────────────────
+            if inferred.isEmpty {
+                print("No properties inferred.")
+                print("")
+                print("Tip: add Codable, Comparable, or Equatable conformances to your types,")
+                print("     or name encode/decode function pairs for automatic detection.")
+            } else {
+                let ready   = inferred.filter { if case .ready = $0.runability { return true }; return false }
+                let pending = inferred.filter { if case .needsGenerator = $0.runability { return true }; return false }
+
+                print("Inferred properties (\(inferred.count))")
+                print(String(repeating: "─", count: 60))
+
+                for prop in inferred {
+                    let marker: String
+                    let note: String
+                    switch prop.runability {
+                    case .ready:
+                        marker = "◈"  // ready to run
+                        note = ""
+                    case .needsGenerator(let types):
+                        marker = "○"  // needs generator
+                        note = "  needs Arbitrary: \(types.joined(separator: ", "))"
                     }
-                    
-                    let type = parts[1].lowercased()
-                    let count = parts.count >= 3 ? Int(parts[2]) ?? 5 : 5
-                    
-                    switch type {
-                    case "int", "integer":
-                        print("Generated integers:")
-                        for _ in 0..<count {
-                            let value = Int.gen.run(using: &xoshiro)
-                            print("  \(value)")
-                        }
-                        
-                    case "string":
-                        print("Generated strings:")
-                        for _ in 0..<count {
-                            let value = String.gen.run(using: &xoshiro)
-                            print("  \"\(value)\"")
-                        }
-                        
-                    case "bool", "boolean":
-                        print("Generated booleans:")
-                        for _ in 0..<count {
-                            let value = Bool.gen.run(using: &xoshiro)
-                            print("  \(value)")
-                        }
-                        
-                    case "array":
-                        print("Generated integer arrays:")
-                        for _ in 0..<count {
-                            let value = [Int].gen.run(using: &xoshiro)
-                            print("  \(value)")
-                        }
-                        
-                    default:
-                        print("Unknown type: \(type)")
-                        print("Available types: int, string, bool, array")
-                    }
-                    
-                case "prop":
-                    guard parts.count >= 2 else {
-                        print("Usage: prop <name>")
-                        continue
-                    }
-                    
-                    let propName = parts[1].lowercased()
-                    print("Running property test: \(propName)")
-                    
-                    switch propName {
-                    case "arithmetic", "math":
-                        let result = await forAll("Quick arithmetic test", count: 20, seed: currentSeed, types: Int.self, Int.self) { (a: Int, b: Int) in
-                            assert(a + b == b + a, "Addition should be commutative")
-                        }
-                        printInteractiveResult(result)
-                        
-                    case "strings":
-                        let result = await forAll("Quick string test", count: 20, seed: currentSeed, types: String.self, String.self) { (s1: String, s2: String) in
-                            assert((s1 + s2).count == s1.count + s2.count, "Concatenation length")
-                        }
-                        printInteractiveResult(result)
-                        
-                    default:
-                        print("Unknown property: \(propName)")
-                        print("Available properties: arithmetic, strings")
-                    }
-                    
-                case "seed":
-                    guard parts.count >= 2, let newSeed = UInt64(parts[1]) else {
-                        print("Usage: seed <number>")
-                        continue
-                    }
-                    
-                    currentSeed = newSeed
-                    xoshiro = Xoshiro(seed: newSeed)
-                    print("Random seed set to: \(newSeed)")
-                    
-                default:
-                    print("Unknown command: \(command)")
-                    print("Type 'help' for available commands")
+                    print("  \(marker)  \(prop.description)\(note)")
+                    print("     rule: \(prop.rule.ruleLabel)   file: \(prop.file)")
+                    print("")
+                }
+
+                print(String(repeating: "─", count: 60))
+                print("  ◈ ready to run:     \(ready.count)")
+                print("  ○ needs generator:  \(pending.count)")
+                print("")
+
+                if !pending.isEmpty {
+                    print("To make pending properties runnable, add Arbitrary conformances.")
+                    print("Run `swiftqc` (no args) to explore them interactively in the workspace.")
                 }
             }
         }
-        
-        private func printInteractiveResult<T>(_ result: TestResult<T>) {
-            switch result {
-            case .succeeded(let testsRun):
-                print("✅ Property passed all \(testsRun) tests")
-            case .falsified(let value, let error, let shrinks, let seed):
-                print("❌ Property failed:")
-                print("   Counterexample: \(value)")
-                print("   Error: \(error)")
-                print("   Shrinks performed: \(shrinks)")
-                print("   Seed: \(String(describing: seed))")
-            }
-        }
-    }
-    
-    struct Examples: AsyncParsableCommand {
-        static let configuration = CommandConfiguration(
-            abstract: "Show SwiftQC usage examples"
-        )
-        
-        func run() async throws {
-            print("""
-            🎯 SwiftQC Examples
-            ===================
-            
-            1. Basic Property Test:
-            
-            await forAll("Addition is commutative") { (a: Int, b: Int) in
-                assert(a + b == b + a)
-            }
-            
-            2. With Custom Configuration:
-            
-            await forAll("String concatenation", count: 200, seed: 12345) { (s1: String, s2: String) in
-                assert((s1 + s2).count == s1.count + s2.count)
-            }
-            
-            3. Array Properties:
-            
-            await forAll("Reverse twice returns original") { (arr: [Int]) in
-                let doubleReversed = arr.reversed().reversed()
-                assert(Array(doubleReversed) == arr)
-            }
-            
-            4. Stateful Testing (requires StateModel implementation):
-            
-            await stateful("My System Model") { (commands: Commands<MyModel>) in
-                try await runCommands(commands)
-            }
-            
-            5. Parallel Testing (requires ParallelModel implementation):
-            
-            await parallel("Concurrent System Test") { (parallelCommands: ParallelCommands<MyModel>) in
-                try await runParallelCommands(parallelCommands)
-            }
-            
-            For more examples, see: https://github.com/Aristide021/SwiftQC
-            """)
-        }
     }
 }
 
-// MARK: - Supporting Reporters
+// MARK: - Silent reporter (TUI owns the display; also used by InferenceRunnerRegistry)
 
-struct JSONReporter: Reporter {
-    func reportSuccess(description: String, iterations: Int) {
-        let json = [
-            "status": "success",
-            "description": description,
-            "iterations": iterations
-        ] as [String: Any]
-        printJSON(json)
-    }
-    
-    func reportFailure<T>(description: String, input: T, error: Error, file: StaticString, line: UInt) {
-        let json = [
-            "status": "failure",
-            "description": description,
-            "input": String(describing: input),
-            "error": error.localizedDescription,
-            "file": String(describing: file),
-            "line": line
-        ] as [String: Any]
-        printJSON(json)
-    }
-    
-    func reportShrinkProgress<T>(from: T, to: T) {
-        let json = [
-            "status": "shrinking",
-            "from": String(describing: from),
-            "to": String(describing: to)
-        ] as [String: Any]
-        printJSON(json)
-    }
-    
-    func reportFinalCounterexample<T>(description: String, input: T, error: Error, file: StaticString, line: UInt) {
-        let json = [
-            "status": "counterexample",
-            "description": description,
-            "input": String(describing: input),
-            "error": error.localizedDescription,
-            "file": String(describing: file),
-            "line": line
-        ] as [String: Any]
-        printJSON(json)
-    }
-    
-    private func printJSON(_ object: [String: Any]) {
-        if let data = try? JSONSerialization.data(withJSONObject: object, options: .prettyPrinted),
-           let string = String(data: data, encoding: .utf8) {
-            print(string)
-        }
-    }
-}
-
-struct VerboseReporter: Reporter {
-    func reportSuccess(description: String, iterations: Int) {
-        print("✅ SUCCESS: '\(description)' - All \(iterations) tests passed")
-    }
-    
-    func reportFailure<T>(description: String, input: T, error: Error, file: StaticString, line: UInt) {
-        print("❌ FAILURE: '\(description)'")
-        print("   Input: \(input)")
-        print("   Error: \(error)")
-        print("   Location: \(file):\(line)")
-    }
-    
-    func reportShrinkProgress<T>(from: T, to: T) {
-        print("🔍 SHRINKING: \(from) → \(to)")
-    }
-    
-    func reportFinalCounterexample<T>(description: String, input: T, error: Error, file: StaticString, line: UInt) {
-        print("🎯 COUNTEREXAMPLE for '\(description)':")
-        print("   Minimal input: \(input)")
-        print("   Error: \(error)")
-        print("   Location: \(file):\(line)")
-    }
+struct SilentReporter: Reporter {
+    func reportSuccess(description: String, iterations: Int) {}
+    func reportFailure(description: String, input: Any, error: Error, file: StaticString, line: UInt) {}
+    func reportShrinkProgress(from: Any, to: Any) {}
+    func reportFinalCounterexample(description: String, input: Any, error: Error, file: StaticString, line: UInt) {}
 }
